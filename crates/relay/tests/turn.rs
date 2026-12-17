@@ -59,7 +59,8 @@ async fn answer(State(api): State<Arc<Api>>, method: Method, uri: Uri, headers: 
     }
     let path = uri.path().strip_prefix("/v1/turn/keys/key123/credentials/").unwrap_or_default();
     if let Some(username) = path.strip_suffix("/revoke") {
-        if api.failing_revokes.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1)).is_ok() {
+        if api.failing_revokes.load(Ordering::SeqCst) > 0 {
+            api.failing_revokes.fetch_sub(1, Ordering::SeqCst);
             return (StatusCode::INTERNAL_SERVER_ERROR, String::new());
         }
         api.revoked.lock().unwrap().push(username.to_owned());
