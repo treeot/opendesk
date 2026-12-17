@@ -929,31 +929,12 @@ where
     // silence there means the viewer is gone (a direct transport may never
     // report a dead peer on its own).
     let mut peer_deadline = tokio::time::Instant::now() + timings.dead_peer;
-    // Poll the host's cursor shape and forward changes so the viewer can draw a
-    // matching pointer. u64::MAX stands for "hidden"; None for nothing sent yet.
-    let mut cursor_interval = tokio::time::interval(Duration::from_millis(66));
-    cursor_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut last_cursor: Option<u64> = None;
+    // The host's cursor shape, so the viewer can draw a matching pointer.
+    let mut cursor_rx = spawn_cursor_watch();
     loop {
         tokio::select! {
-            _ = cursor_interval.tick() => {
-                match crate::cursor::sample() {
-                    crate::cursor::CursorSample::Visible(image) => {
-                        let fingerprint = crate::cursor::fingerprint(&image);
-                        if last_cursor != Some(fingerprint) {
-                            last_cursor = Some(fingerprint);
-                            let shape = Control::CursorShape { width: image.width, height: image.height, hot_x: image.hot_x, hot_y: image.hot_y, rgba: image.rgba };
-                            let _ = sender.send_frame(Tag::Control, &seal_control(&control_sealer, &shape)).await;
-                        }
-                    }
-                    crate::cursor::CursorSample::Hidden => {
-                        if last_cursor != Some(u64::MAX) {
-                            last_cursor = Some(u64::MAX);
-                            let _ = sender.send_frame(Tag::Control, &seal_control(&control_sealer, &Control::CursorHidden)).await;
-                        }
-                    }
-                    crate::cursor::CursorSample::Unavailable => {}
-                }
+            Some(cursor) = cursor_rx.recv() => {
+                let _ = sender.send_frame(Tag::Control, &seal_control(&control_sealer, &cursor)).await;
             },
             _ = tokio::time::sleep_until(peer_deadline) => {
                 log::warn!("viewer sent no control traffic for {}s; ending the session", timings.dead_peer.as_secs());
@@ -1193,6 +1174,39 @@ where
             },
         }
     }
+}
+
+/// How often the cursor shape is checked for changes.
+const CURSOR_POLL: Duration = Duration::from_millis(66);
+
+/// Reports the host's cursor whenever its shape changes, until the receiver
+/// is dropped. Runs on its own thread because the first read on macOS can
+/// block for seconds, which would hold up control messages and keepalives.
+fn spawn_cursor_watch() -> mpsc::Receiver<Control> {
+    let (tx, rx) = mpsc::channel(1);
+    let watch = move || {
+        // u64::MAX stands for "hidden"; None for nothing sent yet.
+        let mut last: Option<u64> = None;
+        while !tx.is_closed() {
+            let (fingerprint, message) = match crate::cursor::sample() {
+                crate::cursor::CursorSample::Visible(image) => (
+                    Some(crate::cursor::fingerprint(&image)),
+                    Control::CursorShape { width: image.width, height: image.height, hot_x: image.hot_x, hot_y: image.hot_y, rgba: image.rgba },
+                ),
+                crate::cursor::CursorSample::Hidden => (Some(u64::MAX), Control::CursorHidden),
+                crate::cursor::CursorSample::Unavailable => (None, Control::CursorHidden),
+            };
+            if fingerprint.is_some() && fingerprint != last {
+                last = fingerprint;
+                if tx.blocking_send(message).is_err() { return; }
+            }
+            std::thread::sleep(CURSOR_POLL);
+        }
+    };
+    if let Err(error) = std::thread::Builder::new().name("cursor-watch".into()).spawn(watch) {
+        log::warn!("could not watch the cursor shape: {error}");
+    }
+    rx
 }
 
 /// Sends audio and encoded video to the viewer until the transport fails or
