@@ -1,6 +1,7 @@
 import { useEffect, useState, type ReactNode } from "react";
-import type { LinkStats, MonitorInfo, Status } from "../lib/api";
+import type { LinkPath, LinkStats, MonitorInfo, Status } from "../lib/api";
 import { SEND_KEYS, type SendKey } from "../lib/input";
+import { pathLabel } from "../lib/stats";
 import { SCALE_MODES, type ScaleMode } from "../lib/scale";
 import { KEYBOARD_MODES, type KeyboardMode } from "../lib/keyboard";
 
@@ -180,19 +181,22 @@ function formatDuration(seconds: number): string {
 /** Round trips above this get the warning colour. */
 export const SLOW_RTT_MS = 100;
 
-const linkLabels = { direct: "Direct", relay: "Relayed" } as const;
-const linkHelp = {
-  direct: "Direct: video and input go straight between the two computers.",
-  relay: "Relayed: a direct connection couldn't be made, so traffic passes through the relay server. It is still end-to-end encrypted, but usually slower.",
-} as const;
+function linkHelp(path: LinkPath): string {
+  switch (path) {
+    case "direct": return "Direct: video and input go straight between the two computers.";
+    case "turn": return "Relayed (UDP): a direct connection couldn't be made, so video and input go over UDP through a TURN server. They are still end-to-end encrypted.";
+    case "relay": return "Relayed (TCP): no UDP connection could be made, so traffic passes through the OpenDesk relay server over TCP. It is still end-to-end encrypted, but usually slower.";
+    default: return "This version of OpenDesk doesn't recognize the connection path.";
+  }
+}
 
 export function LinkBadge({ link }: { link: LinkStats }) {
   const rtt = link.rtt_ms === null ? "—" : `${link.rtt_ms} ms`;
   const measured = link.rtt_ms === null ? "Round trip not measured yet (older versions don't report it)." : `Round trip ${link.rtt_ms} ms.`;
   return (
-    <span className="session-toolbar__link mono" data-path={link.path} data-slow={link.rtt_ms !== null && link.rtt_ms > SLOW_RTT_MS} title={`${linkHelp[link.path]} ${measured}`}>
+    <span className="session-toolbar__link mono" data-path={link.path} data-slow={link.rtt_ms !== null && link.rtt_ms > SLOW_RTT_MS} title={`${linkHelp(link.path)} ${measured}`}>
       <span className="session-toolbar__link-dot" aria-hidden="true" />
-      <span className="session-toolbar__link-label">{linkLabels[link.path]}</span>
+      <span className="session-toolbar__link-label">{pathLabel(link.path)}</span>
       <span className="session-toolbar__link-sep" aria-hidden="true">·</span>
       <span className="session-toolbar__link-rtt">{rtt}</span>
     </span>

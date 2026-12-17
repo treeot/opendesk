@@ -4,8 +4,10 @@
 // it (see reconnect.rs); boxing it would only add an allocation per failure.
 #![allow(clippy::result_large_err)]
 
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{stream::FuturesUnordered, SinkExt, StreamExt};
 use protocol::{control::*, frame, Tag};
+use std::collections::BTreeSet;
+use std::future::Future;
 use tokio::net::TcpStream;
 use tokio::time::{timeout, Duration, Instant};
 use tokio_tungstenite::{connect_async_with_config, tungstenite::Message, MaybeTlsStream, WebSocketStream};
@@ -13,56 +15,123 @@ use tokio_tungstenite::{connect_async_with_config, tungstenite::Message, MaybeTl
 /// The WebSocket type returned by [`connect`].
 pub type RelayWebSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-/// Races every configured relay at once and keeps whichever finishes its
-/// handshake first. The fastest handshake is the nearest, least-loaded relay,
-/// so a session on a far primary no longer pays its latency when a closer
-/// region is listed. Failed attempts drop out and the last error is returned
-/// only if every relay fails.
-pub async fn connect_best(urls: &[String]) -> Result<(String, RelayWebSocket), String> {
-    let attempts = urls.iter().filter(|url| !url.trim().is_empty()).map(|url| {
-        let url = url.clone();
-        async move {
-            match timeout(Duration::from_secs(3), connect(&url)).await {
-                Ok(Ok(ws)) => Ok((url.clone(), ws)),
-                Ok(Err(error)) => Err(error.to_string()),
-                Err(_) => Err(format!("relay connection timed out: {url}")),
+/// The longest a relay gets to finish its handshake.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long a relay listed earlier may still finish its handshake once one
+/// listed later has. Keeps a dead first relay from costing the full timeout.
+const PREFERENCE_GRACE: Duration = Duration::from_secs(1);
+/// The longest a relay gets to answer a `connect`. It answers at once, so
+/// silence means a half-open socket (a VPN re-keying, for example), which
+/// would otherwise block a reconnect past its give-up window.
+const PAIRING_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn usable(urls: &[String]) -> impl Iterator<Item = &String> {
+    urls.iter().filter(|url| !url.trim().is_empty())
+}
+
+async fn connect_in_time(url: &str) -> Result<RelayWebSocket, String> {
+    match timeout(CONNECT_TIMEOUT, connect(url)).await {
+        Ok(result) => result.map_err(|error| error.to_string()),
+        Err(_) => Err(format!("relay connection timed out: {url}")),
+    }
+}
+
+/// Connects to the first relay in list order that works. All are tried at
+/// once, so relays that are down cost at most [`PREFERENCE_GRACE`]. A host
+/// registers on this one; a stable choice lets browser viewers and invite
+/// links, which know a single relay, find it.
+async fn connect_preferred(urls: &[String]) -> Result<(String, RelayWebSocket), String> {
+    let attempts = usable(urls).map(|url| async move { connect_in_time(url).await.map(|ws| (url.clone(), ws)) });
+    first_in_order(attempts).await.unwrap_or_else(|| Err("no relay URLs configured".into()))
+}
+
+/// Runs `attempts` at once and returns the earliest listed success, waiting
+/// [`PREFERENCE_GRACE`] for earlier ones after the first success. The last
+/// error if all fail, `None` if there were none.
+async fn first_in_order<T, Fut>(attempts: impl Iterator<Item = Fut>) -> Option<Result<T, String>>
+where
+    Fut: Future<Output = Result<T, String>>,
+{
+    let mut running: FuturesUnordered<_> = attempts.enumerate().map(|(index, attempt)| async move { (index, attempt.await) }).collect();
+    let mut pending: BTreeSet<usize> = (0..running.len()).collect();
+    let mut best: Option<(usize, T)> = None;
+    let mut last_error = None;
+    let grace = tokio::time::sleep(Duration::ZERO);
+    tokio::pin!(grace);
+    loop {
+        if best.as_ref().is_some_and(|(index, _)| pending.first().is_none_or(|earliest| earliest > index)) { break; }
+        tokio::select! {
+            finished = running.next() => {
+                let Some((index, result)) = finished else { break };
+                pending.remove(&index);
+                match result {
+                    Ok(value) => {
+                        if best.is_none() { grace.as_mut().reset(Instant::now() + PREFERENCE_GRACE); }
+                        if best.as_ref().is_none_or(|(known, _)| index < *known) { best = Some((index, value)); }
+                    }
+                    Err(error) => last_error = Some(error),
+                }
             }
+            () = &mut grace, if best.is_some() => break,
         }
-    });
-    first_ok(attempts, "no relay URLs configured").await
+    }
+    best.map(|(_, value)| Ok(value)).or(last_error.map(Err))
 }
 
-/// Drives `attempts` concurrently and returns the first to resolve to `Ok`,
-/// cancelling the rest. If all fail, the last error is returned (or
-/// `empty_error` when there were none).
-async fn first_ok<T, Fut, I>(attempts: I, empty_error: &str) -> Result<T, String>
-where
-    I: IntoIterator<Item = Fut>,
-    Fut: std::future::Future<Output = Result<T, String>>,
-{
-    use futures_util::stream::{FuturesUnordered, StreamExt};
-    let mut racing: FuturesUnordered<Fut> = attempts.into_iter().collect();
-    let mut last_error = empty_error.to_owned();
-    while let Some(result) = racing.next().await {
+/// A viewer's socket, paired with the host it asked for.
+pub struct HostConnection {
+    pub ws: RelayWebSocket,
+    pub session: String,
+    pub ice_servers: Vec<IceServer>,
+}
+
+/// Why one relay did not pair the viewer, most useful to the user first.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum ConnectFailure {
+    /// The relay is limiting this network, so it never said whether the host
+    /// is there.
+    Limited,
+    Unavailable,
+    Refused,
+    /// Unreachable, or an answer that made no sense.
+    Failed,
+}
+
+/// Asks every relay for `target` at once and keeps the one that pairs. The
+/// host registers on only one of them, and which one depends on what it can
+/// reach, so a single relay saying the host is offline settles nothing.
+pub async fn connect_to_host(urls: &[String], target: &str, viewer_id: &str) -> Result<HostConnection, String> {
+    let mut attempts: FuturesUnordered<_> = usable(urls).map(|url| connect_through(url, target, viewer_id)).collect();
+    let mut worst: Option<(ConnectFailure, String)> = None;
+    while let Some(result) = attempts.next().await {
         match result {
-            Ok(value) => return Ok(value),
-            Err(error) => last_error = error,
+            Ok(connection) => return Ok(connection),
+            Err(failure) => if worst.as_ref().is_none_or(|known| failure.0 < known.0) { worst = Some(failure); },
         }
     }
-    Err(last_error)
+    Err(worst.map_or_else(|| "no relay URLs configured".into(), |(_, message)| message))
 }
 
-pub async fn select_first_reachable<F, Fut>(urls: &[String], mut connector: F) -> Result<String, String>
-where
-    F: FnMut(String) -> Fut,
-    Fut: std::future::Future<Output = Result<(), String>>,
-{
-    for url in urls {
-        if connector(url.clone()).await.is_ok() {
-            return Ok(url.clone());
+async fn connect_through(url: &str, target: &str, viewer_id: &str) -> Result<HostConnection, (ConnectFailure, String)> {
+    let failed = |message: &str| (ConnectFailure::Failed, message.to_owned());
+    let mut ws = connect_in_time(url).await.map_err(|error| failed(&error))?;
+    connect_to(&mut ws, target, viewer_id).await.map_err(|error| failed(&error.to_string()))?;
+    let reply = timeout(PAIRING_REPLY_TIMEOUT, ws.next()).await.map_err(|_| failed("relay did not answer the connection request"))?;
+    let Some(Ok(Message::Binary(message))) = reply else { return Err(failed("relay closed while connecting")) };
+    let control = frame::unwrap(&message).filter(|(tag, _)| *tag == Tag::Control).and_then(|(_, body)| Control::from_bytes(body));
+    match control {
+        Some(Control::Paired { session, ice_servers, .. }) => Ok(HostConnection { ws, session, ice_servers }),
+        Some(Control::Error { code }) => {
+            let failure = match code.as_str() {
+                ERROR_CONNECT_RATE | ERROR_RELAY_BUSY => ConnectFailure::Limited,
+                ERROR_PEER_UNAVAILABLE => ConnectFailure::Unavailable,
+                ERROR_INVALID_CONNECT | ERROR_INVALID_CONTROL => ConnectFailure::Refused,
+                _ => ConnectFailure::Failed,
+            };
+            Err((failure, crate::reconnect::connect_refusal_message(&code).unwrap_or("invalid pairing message").to_owned()))
         }
+        _ => Err(failed("invalid pairing message")),
     }
-    Err("no relay reachable".into())
 }
 
 /// Open a WebSocket connection to a relay endpoint (`ws://` or `wss://`).
@@ -100,15 +169,30 @@ pub async fn register(
     .await
 }
 
-/// Ask the first reachable relay which of `ids` have a host online right now.
-/// Opens a short-lived socket, sends one `Presence` query, and returns the
-/// online subset. A missing or malformed answer resolves to an empty list.
+/// Ask every relay which of `ids` have a host online right now, and return
+/// those online on any of them. A relay that is down is skipped; an error
+/// means none could be reached.
 pub async fn query_presence(urls: &[String], ids: &[String]) -> Result<Vec<String>, String> {
-    use futures_util::{SinkExt, StreamExt};
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    let (_, mut ws) = connect_best(urls).await?;
+    let results = futures_util::future::join_all(usable(urls).map(|url| query_presence_on(url, ids))).await;
+    let mut online = BTreeSet::new();
+    let mut answered = false;
+    let mut last_error = String::from("no relay URLs configured");
+    for result in results {
+        match result {
+            Ok(found) => { answered = true; online.extend(found); }
+            Err(error) => last_error = error,
+        }
+    }
+    if answered { Ok(online.into_iter().collect()) } else { Err(last_error) }
+}
+
+/// Opens a short-lived socket, sends one `Presence` query, and returns the
+/// online subset. A missing or malformed answer resolves to an empty list.
+async fn query_presence_on(url: &str, ids: &[String]) -> Result<Vec<String>, String> {
+    let mut ws = connect_in_time(url).await?;
     let query = Control::Presence { ids: ids.to_vec() };
     ws.send(Message::Binary(frame::wrap(Tag::Control, &query.to_bytes()).into()))
         .await
@@ -135,14 +219,16 @@ pub async fn query_presence(urls: &[String], ids: &[String]) -> Result<Vec<Strin
 pub struct Pairing {
     pub session: String,
     pub peer_id: String,
+    /// TURN servers for this session, empty unless the relay has TURN.
+    pub ice_servers: Vec<protocol::control::IceServer>,
 }
 
-/// Connect to the first reachable relay and register `peer_id` with `token`.
+/// Connect to the first relay in the list that works and register `peer_id` with `token`.
 /// Returns the relay's URL with the socket. The relay does not acknowledge
 /// registration; a rejection surfaces as the socket closing in
 /// [`await_pairing`] (see [`settle_registration`]).
 pub async fn register_host(urls: &[String], peer_id: &str, token: &str) -> Result<(String, RelayWebSocket), String> {
-    let (url, mut ws) = connect_best(urls).await?;
+    let (url, mut ws) = connect_preferred(urls).await?;
     register(&mut ws, peer_id, token).await.map_err(|error| error.to_string())?;
     Ok((url, ws))
 }
@@ -215,7 +301,7 @@ async fn await_pairing_within(ws: &mut RelayWebSocket, limit: Duration, ping_eve
             return Err("invalid pairing message".into());
         };
         return match Control::from_bytes(body) {
-            Some(Control::Paired { session, peer_id, .. }) => Ok(Pairing { session, peer_id }),
+            Some(Control::Paired { session, peer_id, ice_servers, .. }) => Ok(Pairing { session, peer_id, ice_servers }),
             Some(Control::Error { code }) => Err(match registration_refusal(&code) {
                 Some(reason) => format!("relay rejected registration ({code}): {reason}"),
                 None => format!("relay rejected registration ({code})"),
@@ -293,7 +379,6 @@ pub async fn connect_to(
 
 #[cfg(test)]
 mod tests {
-    use super::select_first_reachable;
     use std::time::Duration;
 
     /// Regression: release builds once shipped without TLS, so every wss://
@@ -374,39 +459,110 @@ mod tests {
         assert_eq!(super::refusal_retry_after("relay closed while hosting"), None);
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn connect_best_keeps_the_fastest_relay() {
-        use std::future::Future;
-        use std::pin::Pin;
-        let after = |ms: u64, result: Result<&'static str, String>| -> Pin<Box<dyn Future<Output = Result<&'static str, String>>>> {
-            Box::pin(async move { tokio::time::sleep(Duration::from_millis(ms)).await; result })
-        };
-        // A far relay (500 ms) is listed first and a broken one fails fast, but
-        // the closest relay's handshake (10 ms) is the one that is kept.
-        let winner = super::first_ok(
-            vec![after(500, Ok("far")), after(1, Err("down".into())), after(10, Ok("near"))],
-            "none",
-        ).await.unwrap();
-        assert_eq!(winner, "near");
+    type Attempt = std::pin::Pin<Box<dyn std::future::Future<Output = Result<&'static str, String>>>>;
+
+    fn after(ms: u64, result: Result<&'static str, &str>) -> Attempt {
+        let result = result.map_err(str::to_owned);
+        Box::pin(async move { tokio::time::sleep(Duration::from_millis(ms)).await; result })
     }
 
     #[tokio::test(start_paused = true)]
-    async fn connect_best_reports_the_last_error_when_all_fail() {
-        use std::future::Future;
-        use std::pin::Pin;
-        let fail = |ms: u64, msg: &'static str| -> Pin<Box<dyn Future<Output = Result<&'static str, String>>>> {
-            Box::pin(async move { tokio::time::sleep(Duration::from_millis(ms)).await; Err(msg.into()) })
-        };
-        let error = super::first_ok(vec![fail(1, "first"), fail(5, "last")], "none").await.unwrap_err();
-        assert_eq!(error, "last");
+    async fn the_first_listed_relay_wins_even_when_slower() {
+        let started = tokio::time::Instant::now();
+        let winner = super::first_in_order(vec![after(400, Ok("first")), after(10, Ok("near"))].into_iter()).await;
+        assert_eq!(winner, Some(Ok("first")));
+        assert_eq!(started.elapsed(), Duration::from_millis(400));
     }
 
-    #[tokio::test]
-    async fn selection_returns_first_reachable_url_in_order() {
-        let urls = vec!["wss://eu".into(), "wss://us".into(), "wss://apac".into()];
-        let selected = select_first_reachable(&urls, |url| async move {
-            if url == "wss://us" { Ok(()) } else { Err("offline".into()) }
-        }).await.unwrap();
-        assert_eq!(selected, "wss://us");
+    #[tokio::test(start_paused = true)]
+    async fn relays_that_are_down_do_not_hold_up_the_next_one() {
+        let started = tokio::time::Instant::now();
+        // Refused at once: nothing to wait for.
+        let winner = super::first_in_order(vec![after(1, Err("down")), after(10, Ok("second")), after(5, Ok("third"))].into_iter()).await;
+        assert_eq!((winner, started.elapsed()), (Some(Ok("second")), Duration::from_millis(10)));
+        // Silent: only the grace period is lost.
+        let started = tokio::time::Instant::now();
+        let winner = super::first_in_order(vec![after(3_000, Err("timed out")), after(10, Ok("second"))].into_iter()).await;
+        assert_eq!((winner, started.elapsed()), (Some(Ok("second")), Duration::from_millis(1_010)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_last_error_is_reported_when_every_relay_fails() {
+        let result = super::first_in_order(vec![after(1, Err("first")), after(5, Err("last"))].into_iter()).await;
+        assert_eq!(result, Some(Err("last".into())));
+        assert_eq!(super::first_in_order(std::iter::empty::<Attempt>()).await, None);
+    }
+
+    async fn start_relay() -> (String, relay::RelayHandle, tokio::sync::watch::Sender<bool>) {
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let (app, handle) = relay::relay_with_shutdown(shutdown.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/ws", listener.local_addr().unwrap());
+        tokio::spawn(relay::serve(listener, app, Duration::from_secs(5), shutdown));
+        (url, handle, stop)
+    }
+
+    /// A URL nothing listens on.
+    async fn dead_relay() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        format!("ws://{}/ws", listener.local_addr().unwrap())
+    }
+
+    const HOST: &str = "111111111";
+    const VIEWER: &str = "222222222";
+
+    /// The host can only reach one relay, whichever it is; the viewer, with
+    /// both listed in either order, must find it there.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_viewer_finds_the_host_on_any_listed_relay() {
+        let (a, relay_a, _stop_a) = start_relay().await;
+        let (b, relay_b, _stop_b) = start_relay().await;
+        for (host_relay, handle) in [(&a, &relay_a), (&b, &relay_b)] {
+            for order in [[a.clone(), b.clone()], [b.clone(), a.clone()]] {
+                let (_, mut host) = super::register_host(std::slice::from_ref(host_relay), HOST, &"ab".repeat(32)).await.unwrap();
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while !handle.is_online(HOST) { tokio::time::sleep(Duration::from_millis(5)).await; }
+                }).await.unwrap();
+                assert_eq!(super::query_presence(&order, &[HOST.into(), VIEWER.into()]).await.unwrap(), [HOST]);
+
+                let (viewer, pairing) = tokio::join!(super::connect_to_host(&order, HOST, VIEWER), super::await_pairing(&mut host));
+                assert_eq!(viewer.map(|connection| connection.session).unwrap(), pairing.unwrap().session);
+                // Both sockets close here; wait so the next round starts clean.
+                drop(host);
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while handle.is_online(HOST) { tokio::time::sleep(Duration::from_millis(5)).await; }
+                }).await.unwrap();
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_host_registers_on_the_first_listed_relay_that_works() {
+        let (a, relay_a, _stop_a) = start_relay().await;
+        let (b, relay_b, _stop_b) = start_relay().await;
+        let dead = dead_relay().await;
+        for _ in 0..5 {
+            let (url, _ws) = super::register_host(&[a.clone(), b.clone()], HOST, &"ab".repeat(32)).await.unwrap();
+            assert_eq!(url, a);
+        }
+        assert!(!relay_b.is_online(HOST));
+        let (url, _ws) = super::register_host(&[dead, b.clone(), a], HOST, &"ab".repeat(32)).await.unwrap();
+        assert_eq!(url, b);
+        drop(relay_a);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_offline_host_is_reported_as_offline_even_with_a_relay_down() {
+        let (a, _relay, _stop) = start_relay().await;
+        let dead = dead_relay().await;
+        for order in [[a.clone(), dead.clone()], [dead.clone(), a.clone()]] {
+            let error = super::connect_to_host(&order, HOST, VIEWER).await.map(|_| ()).unwrap_err();
+            assert_eq!(error, crate::reconnect::PEER_UNAVAILABLE_MESSAGE);
+            assert_eq!(super::query_presence(&order, &[HOST.into()]).await, Ok(Vec::new()));
+        }
+        // With no relay to ask, the viewer keeps retrying.
+        let error = super::connect_to_host(std::slice::from_ref(&dead), HOST, VIEWER).await.map(|_| ()).unwrap_err();
+        assert!(crate::reconnect::should_retry_viewer(crate::reconnect::classify_viewer_error(&error), false), "{error}");
+        assert!(super::query_presence(&[dead], &[HOST.into()]).await.is_err());
     }
 }

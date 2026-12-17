@@ -9,7 +9,7 @@ across the top. From left to right:
 | Control | What it does |
 | --- | --- |
 | Dot and ID | The host you're connected to. The dot turns amber while reconnecting. |
-| **Direct** / **Relayed** badge | How the video travels, and the round trip in milliseconds. See [below](#direct-or-relayed). |
+| **Direct** / **Relayed (UDP)** / **Relayed (TCP)** badge | How the video travels, and the round trip in milliseconds. See [below](#direct-or-relayed). |
 | **Fullscreen** | Fills the screen with the remote desktop. Press it again to leave. |
 | Monitor picker | Lists the host's displays with their resolution and marks the primary. **Add display…** adds a [virtual display](/docs/virtual-displays/) when the host allows it. |
 | **New window** | Opens the chosen monitor in its own window, so you can put each of the host's screens on one of yours. Shows when the host has more than one display. The window controls that monitor while your pointer is in it. |
@@ -34,12 +34,20 @@ OpenDesk first tries a direct UDP connection between the two computers, the
 same way video calls do. If that works, the badge says **Direct** and video
 and input go straight between the two machines.
 
-If a firewall or network blocks it, the badge says **Relayed**: the traffic
-goes through the relay server instead. It's still end-to-end encrypted, just
-usually slower. Hover over the badge for an explanation.
+If a firewall or network blocks it, the traffic goes through a server
+instead:
+
+- **Relayed (UDP)**: through a TURN server, still over UDP. This is only
+  possible when whoever runs the relay has
+  [set up TURN](/docs/self-hosting/#turn).
+- **Relayed (TCP)**: through the OpenDesk relay. This is the last resort,
+  used when there is no TURN server or the network blocks UDP. It's usually
+  the slowest.
+
+Both are still end-to-end encrypted. Hover over the badge for an explanation.
 
 The number after the badge is the round trip time. It turns amber above
-100 ms. On a relayed connection, a relay closer to both computers helps; see
+100 ms. On a **Relayed (TCP)** connection, a relay closer to both computers helps; see
 [Self-hosting a relay](/docs/self-hosting/).
 
 ## Clipboard

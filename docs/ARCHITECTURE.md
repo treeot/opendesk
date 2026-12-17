@@ -29,12 +29,18 @@ The relay parses the initial register/connect control messages and the pairing
 and ICE-signaling messages needed to connect peers. It does not
 interpret desktop protocol messages or decrypt sealed session payloads.
 
+With `RELAY_TURN_KEY_ID` and `RELAY_TURN_KEY_API_TOKEN` set, the relay also
+creates a short-lived Cloudflare TURN credential for each pairing and revokes
+it when the session ends. Setup is in
+[DEPLOYMENT.md](DEPLOYMENT.md#turn-optional).
+
 ### `crates/host-core`
 
 `host-core` handles session setup and transport selection. It completes
 SPAKE2 key confirmation before starting capture or input injection, gathers
-ICE candidates, attempts a direct UDP connection, and keeps the relay-backed
-transport as the fallback. Its reliable WebSocket channel separates ordered
+ICE candidates, attempts a direct UDP connection, then UDP through a TURN
+server if the relay offered one, and keeps the relay-backed transport as the
+last resort. Its reliable WebSocket channel separates ordered
 data from lossy media/input delivery.
 
 The host role controls ICE nomination. The viewer role accepts the nominated
@@ -52,18 +58,26 @@ URL, peer ID, recent IDs, contacts, and optional unattended-access settings.
 
 1. Both endpoints open an outbound WebSocket to the relay's `/ws` endpoint.
 2. The host registers its peer ID. The viewer sends a connect request for
-   that ID. The relay pairs the sockets and sends each endpoint a session ID.
+   that ID. The relay pairs the sockets and sends each endpoint a `paired`
+   message with the session ID and, if TURN is configured, the TURN server
+   and its short-lived credential.
 3. The endpoints exchange SPAKE2 messages and key-confirmation MACs. The
    password is not sent to the relay.
 4. After confirmation, the endpoints exchange ICE credentials and candidates
    through the same relay WebSocket. These are signaling messages, not desktop content.
-5. ICE attempts a direct UDP path. If nomination succeeds, media and input use
-   that direct path. If ICE times out, the session uses the already-open relay
-   WebSocket as the fallback. No inbound listening port or port forwarding is
-   required.
+5. ICE picks the media path. Media and input use the first of these that
+   works:
+   - `direct`: peer-to-peer UDP.
+   - `turn`: UDP through the TURN server, when the relay operator configured
+     one.
+   - `relay`: the already-open relay WebSocket, over TCP, once ICE times out.
+
+   Desktop TURN runs only over UDP, so a network that blocks UDP still ends up
+   on the relay. The browser viewer always uses the relay. No inbound
+   listening port or port forwarding is required.
 6. The viewer toolbar shows which path is in use and its round-trip time.
-   On the direct path the host measures it from UDP feedback and passes it
-   on; on the relay the viewer sends sealed pings that the host answers.
+   On the direct and TURN paths the host measures it from UDP feedback and
+   passes it on; on the relay the viewer sends sealed pings that the host answers.
    Relayed hosts from beta.5 and earlier don't answer, so the badge shows
    the path with no time.
 
@@ -76,8 +90,8 @@ the host-core agent configuration.
 ## Channel model
 
 Each channel has independent directional keys derived from the SPAKE2 shared
-secret. The relay transport carries tagged frames; direct UDP carries the
-same sealed protocol frames.
+secret. The relay transport carries tagged frames; direct UDP and TURN carry
+the same sealed protocol frames.
 
 | Function | Protocol path | Key space |
 | --- | --- | --- |

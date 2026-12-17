@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { LinkPath } from "../lib/api";
 import Toolbar, { monitorName, virtualDisplaySize } from "./Toolbar";
 
 describe("monitorName", () => {
@@ -174,13 +175,28 @@ describe("connection badge", () => {
     expect(element.title).toMatch(/straight between the two computers.*Round trip 14 ms/);
   });
 
-  it("shows a dash while the latency is unknown and explains Relayed", () => {
+  it("shows a dash while the latency is unknown and explains the TCP relay", () => {
     const { container } = render(<Toolbar remoteId="123" link={{ path: "relay", rtt_ms: null }} onDisconnect={vi.fn()} />);
     const element = badge(container)!;
-    expect(element.textContent).toBe("Relayed·—");
+    expect(element.textContent).toBe("Relayed (TCP)·—");
     expect(element.dataset.path).toBe("relay");
     expect(element.title).toMatch(/relay server/);
     expect(element.title).toMatch(/not measured/);
+  });
+
+  it("tells a TURN path apart from the TCP relay", () => {
+    const { container } = render(<Toolbar remoteId="123" link={{ path: "turn", rtt_ms: 32 }} onDisconnect={vi.fn()} />);
+    const element = badge(container)!;
+    expect(element.textContent).toBe("Relayed (UDP)·32 ms");
+    expect(element.dataset.path).toBe("turn");
+    expect(element.title).toMatch(/over UDP through a TURN server.*Round trip 32 ms/);
+  });
+
+  it("doesn't show an unknown path as Direct", () => {
+    const { container } = render(<Toolbar remoteId="123" link={{ path: "quantum" as LinkPath, rtt_ms: 9 }} onDisconnect={vi.fn()} />);
+    const element = badge(container)!;
+    expect(element.textContent).toBe("Unknown path·9 ms");
+    expect(element.title).toMatch(/doesn't recognize/);
   });
 
   it("warns above 100 ms", () => {

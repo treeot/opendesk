@@ -55,7 +55,7 @@ Run the relay where both machines can reach it, then point both apps at it
 | # | Step | Expected |
 |---|------|----------|
 | 1 | Open the app on both. Viewer: enter host ID + password, Connect | Host shows accept dialog |
-| 2 | Accept | Viewer shows the host screen within a few seconds; the toolbar shows Direct or Relayed and a round-trip time |
+| 2 | Accept | Viewer shows the host screen within a few seconds; the toolbar shows Direct, Relayed (UDP) or Relayed (TCP) and a round-trip time |
 | 3 | Move mouse, click, type (incl. symbols like `@#{}`) | Host reacts; characters match |
 | 4 | Turn clipboard sync on in the toolbar (it starts off), copy text on each side | Clipboard syncs both ways |
 | 5 | Send a file both ways | Consent prompt, file arrives, size matches |
@@ -82,6 +82,41 @@ Run the relay where both machines can reach it, then point both apps at it
 | 26 | Windows host: add a display, then quit OpenDesk from the tray | The display goes away with the app |
 | 27 | Headless Windows host (no monitor or dummy plug) with the driver and the setting on | The viewer sees a 1920x1080 virtual display; after Disconnect it is gone |
 | 28 | Windows host: **Uninstall driver** | It disappears from Device Manager; Home offers **Install virtual display driver** again |
+
+### TURN
+
+Needs a relay with TURN set up, see
+[TURN (optional)](DEPLOYMENT.md#turn-optional), and the desktop app on both
+computers.
+
+1. Put the computers on two different networks, such as home broadband and a
+   phone hotspot.
+2. In the firewall on one of them, block UDP to and from the other network's
+   public IP addresses (IPv4, and IPv6 if it has it). Leave other UDP open so
+   both can reach the TURN server.
+3. Connect. The badge shows **Relayed (UDP)** with a round trip. **More →
+   Session stats** shows the same under **Connection**, and a packet loss
+   percentage once it has been measured.
+4. Block all outbound UDP on that computer and reconnect. Both now show
+   **Relayed (TCP)**.
+5. Remove the rules and reconnect. The path is **Direct** if the two networks
+   allow it.
+
+### VPN with a kill switch
+
+Uses the same relay. Do this on one computer with a VPN such as Proton VPN
+and its kill switch on.
+
+1. Connect the VPN, then start a session. OpenDesk's traffic goes inside the
+   tunnel. TURN should work while the VPN is connected; if a direct path
+   can't be made, the badge shows **Relayed (UDP)**. If the VPN blocks UDP,
+   it shows **Relayed (TCP)**.
+2. Make the VPN drop without turning the kill switch off, for example by
+   blocking its server in the router. The kill switch blocks everything and
+   the session stops. Nothing should go around the tunnel.
+3. Let the VPN reconnect within a minute, which is how long the viewer keeps
+   retrying. The session reconnects. After a longer break, connect again by
+   hand.
 
 `cargo run -p host-core --example virtual_display` on a Mac adds a 1280x720
 display and a 2560x1440 HiDPI one for two seconds each and removes them. On

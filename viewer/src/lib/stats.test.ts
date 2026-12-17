@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { codecName, formatBitrate, formatLoss, StreamMeter, STATS_WINDOW_MS } from "./stats";
+import type { LinkPath } from "./api";
+import { codecName, formatBitrate, formatLoss, pathLabel, StreamMeter, STATS_WINDOW_MS } from "./stats";
 
 const frame = { codec: 1, width: 1920, height: 1080 };
 
@@ -39,5 +40,14 @@ describe("stream stats", () => {
     expect(formatLoss("relay", null)).toContain("TCP");
     expect(formatLoss("direct", null)).toBe("Not measured");
     expect(formatLoss("direct", 1.25)).toBe("1.3%");
+    expect(formatLoss("turn", null)).toBe("Not measured");
+    expect(formatLoss("turn", 1.25)).toBe("1.3%");
+  });
+
+  it("names each path and never calls an unknown one Direct", () => {
+    expect(pathLabel("direct")).toBe("Direct");
+    expect(pathLabel("turn")).toBe("Relayed (UDP)");
+    expect(pathLabel("relay")).toBe("Relayed (TCP)");
+    expect(pathLabel("constructor" as LinkPath)).toBe("Unknown path");
   });
 });

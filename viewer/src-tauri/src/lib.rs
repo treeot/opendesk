@@ -22,10 +22,9 @@ mod viewer;
 
 use config::ConfigStore;
 use contacts::{Contact, ContactStore};
-use futures_util::StreamExt;
 use host_core::audit::{kind as audit_kind, AuditEvent};
 use host_core::{clipboard::{ArboardBackend, ClipboardSync}, datachan::{FileRouter, IncomingTransfer}, filexfer::{ConsentDecision, FileReceiver, FileSink, FileSource, FileSender, FlowTimeouts, TransferGate}, roles::DataHandle, transport::reliable::ReliableSender};
-use protocol::{chat::ChatMsg, clipboard::ClipboardContent, control::{Control, MonitorInfo}, crypto::{Opener, Sealer}, datamsg::DataMsg, filexfer::FileMsg, frame, Tag};
+use protocol::{chat::ChatMsg, clipboard::ClipboardContent, control::{Control, MonitorInfo}, crypto::{Opener, Sealer}, datamsg::DataMsg, filexfer::FileMsg, Tag};
 use serde::Serialize;
 use std::{collections::HashMap, fs, fs::OpenOptions, io, path::{Path, PathBuf}, sync::{atomic::{AtomicBool, Ordering}, mpsc as std_mpsc, Arc, Mutex}, time::{Duration, Instant}};
 use tauri::{AppHandle, Emitter, Manager};

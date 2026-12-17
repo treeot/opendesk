@@ -39,7 +39,7 @@ path is used whenever the network allows it.
 |---|---|
 | 🔒 **End-to-end encrypted** | SPAKE2 password key exchange, ChaCha20-Poly1305 for every frame and keystroke |
 | 🛰️ **Self-hosted relay** | One small Rust binary or Docker image; it never sees your screen or keys |
-| ⚡ **Direct when possible** | Peer-to-peer UDP with automatic fallback to the relay; latency badge in the toolbar |
+| ⚡ **Direct when possible** | Peer-to-peer UDP, then UDP through a TURN server if the relay operator [set one up](docs/DEPLOYMENT.md#turn-optional), then TCP through the relay; path and latency badge in the toolbar |
 | 🖥️ **Hardware H.264** | VideoToolbox on macOS, Media Foundation on Windows, openh264 elsewhere |
 | 🔊 **System sound** | macOS 14.6+, Windows, Linux (PulseAudio / PipeWire) |
 | 📁 **Files and clipboard** | Encrypted file and folder transfer with consent and hash check; text clipboard sync |
@@ -78,7 +78,7 @@ covers each step in more detail.
 | **macOS** 12.3+ | ✅ | ✅ | Most tested. Needs Screen Recording and Accessibility |
 | **Windows** 10 1803+ | ✅ | ✅ | Less runtime-tested than macOS |
 | **Linux** | ✅ | ✅ | PipeWire + xdg-desktop-portal; Wayland input is limited |
-| **Browser** | — | ✅ | Relay only (no direct connection); can't host |
+| **Browser** | — | ✅ | TCP relay only (no direct or TURN connection); can't host |
 
 Release builds are not code-signed. The
 [install guide](https://opendesk.treeot.dev/docs/getting-started/) shows how to
@@ -93,11 +93,15 @@ open them.
           └───────────── direct UDP when reachable ─────────────┘
 ```
 
+If the direct path fails and the relay has TURN configured, the desktop apps
+try UDP through the TURN server before they fall back to the relay. It
+carries the same sealed bytes.
+
 | Crate | What it does |
 |---|---|
 | [`crates/protocol`](crates/protocol) | Wire types, SPAKE2 handshake, sealing and key derivation |
 | [`crates/relay`](crates/relay) | axum WebSocket server that pairs peers by ID and forwards sealed bytes |
-| [`crates/host-core`](crates/host-core) | Transport (ICE, relay fallback), capture, encoding, input injection |
+| [`crates/host-core`](crates/host-core) | Transport (ICE, TURN, relay fallback), capture, encoding, input injection |
 | [`viewer/`](viewer) | Tauri + React desktop app that both hosts and views |
 | [`crates/web-core`](crates/web-core) · [`web/`](web) | The browser viewer, compiled to WebAssembly |
 | [`site/`](site) | The website and docs (Astro + Starlight, Markdown pages) |
@@ -138,6 +142,7 @@ To run two instances on one machine, see [`docs/TESTING.md`](docs/TESTING.md).
 ## Roadmap
 
 - [x] Direct UDP with relay fallback, end-to-end encryption
+- [x] Optional UDP fallback through a Cloudflare TURN server
 - [x] Hardware H.264 on macOS and Windows
 - [x] Files, clipboard, audio, recording, multi-monitor
 - [x] Unattended access with 2FA, start at sign-in

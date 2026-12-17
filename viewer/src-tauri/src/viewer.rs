@@ -103,13 +103,6 @@ impl AuxVideoSinks {
 /// How often the session toolbar's connection badge is refreshed.
 const LINK_STATS_INTERVAL: Duration = Duration::from_secs(1);
 
-/// How long to wait for the relay's pairing reply before treating the socket as
-/// dead. The relay answers a connect request at once (pairing or an error), so
-/// silence means a half-open socket (e.g. a VPN re-keying). Without this bound
-/// a reconnect attempt blocks here forever, past the give-up window, and the
-/// viewer freezes on the last frame instead of retrying or ending the session.
-const PAIRING_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
-
 /// Sends the session's path and RTT to the UI until aborted.
 fn spawn_link_stats(app: AppHandle, link: host_core::transport::LinkStatus) -> tauri::async_runtime::JoinHandle<()> {
     tauri::async_runtime::spawn(async move {
@@ -303,29 +296,8 @@ pub(crate) fn connect(
                 let password = password.clone();
                 let auth_code = auth_code.clone();
                 let attempt_result = async {
-            let (_, mut ws) = host_core::relay_client::connect_best(&relay_urls).await?;
-            host_core::relay_client::connect_to(&mut ws, &target, &viewer_id)
-                .await
-                .map_err(|error| error.to_string())?;
-
-            let paired = tokio::time::timeout(PAIRING_REPLY_TIMEOUT, ws.next())
-                .await
-                .map_err(|_| "relay did not answer the connection request".to_string())?;
-            let Some(Ok(tokio_tungstenite::tungstenite::Message::Binary(message))) = paired
-            else {
-                return Err::<(), String>("relay closed while connecting".into());
-            };
-            let Some((Tag::Control, body)) = frame::unwrap(&message) else {
-                return Err("invalid pairing message".into());
-            };
-            let session = match protocol::control::Control::from_bytes(body) {
-                Some(protocol::control::Control::Paired { session, .. }) => session,
-                Some(protocol::control::Control::Error { code }) => {
-                    let refusal = host_core::reconnect::connect_refusal_message(&code);
-                    return Err(refusal.unwrap_or("invalid pairing message").into());
-                }
-                _ => return Err("invalid pairing message".into()),
-            };
+            let host_core::relay_client::HostConnection { ws, session, ice_servers } =
+                host_core::relay_client::connect_to_host(&relay_urls, &target, &viewer_id).await?;
             let (frame_tx, mut frame_rx) = mpsc::channel::<Vec<u8>>(VIDEO_QUEUE_DEPTH);
             let (input_tx, input_rx) = mpsc::channel::<Vec<u8>>(256);
             let (monitor_tx, mut monitor_rx) = mpsc::channel::<Vec<u8>>(16);
@@ -429,6 +401,7 @@ pub(crate) fn connect(
                     ws,
                     &password,
                     &session,
+                    &ice_servers,
                     frame_tx,
                     input_rx,
                     Some(data_ready_tx),

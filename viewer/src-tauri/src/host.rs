@@ -170,7 +170,7 @@ pub(crate) fn prune_identity_conflicts(app: &AppHandle, relays: Option<&[String]
 /// slot. Callers may also cancel by dropping the future (task abort or a
 /// `select!` on the host thread's stop signal).
 ///
-/// Registration uses the saved relay list in order (first reachable wins),
+/// Registration uses the saved relay list in order (first that works wins),
 /// and starts over at once when [`notify_relays_changed`] reports a new list.
 /// A relay that refuses the ID is skipped while others are left: a new ID
 /// is picked if no relay has accepted this one yet, otherwise the ID is kept
@@ -356,7 +356,7 @@ pub(crate) async fn run_paired_host_session(
     params: HostSessionParams,
     stop_rx: &mut oneshot::Receiver<()>,
 ) -> HostSessionEnd {
-    let host_core::relay_client::Pairing { session: ice_session, peer_id } = pairing;
+    let host_core::relay_client::Pairing { session: ice_session, peer_id, ice_servers } = pairing;
     let started_at = std::time::Instant::now();
     // Set once the viewer has passed the password (and 2FA) checks, which is
     // when host-core asks for approval.
@@ -392,6 +392,7 @@ pub(crate) async fn run_paired_host_session(
             refusal: admission.refusal(),
             idle_timeout,
             recording,
+            ice_servers,
         };
         let (disconnect_tx, disconnect_rx) = oneshot::channel::<()>();
         state.disconnect_viewer = Some(disconnect_tx);

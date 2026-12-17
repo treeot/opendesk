@@ -33,8 +33,8 @@ advisory is published unless you prefer otherwise.
 
 The media keys cover screen video, audio, and remote input. File and
 clipboard messages use the reliable Data channel and its own keys. Monitor
-control messages use the Control keys. The relay fallback and the direct UDP
-path carry the same sealed payloads.
+control messages use the Control keys. The relay fallback, the direct UDP
+path, and the TURN path carry the same sealed payloads.
 
 TLS/WSS protects the network hop to the relay and reverse proxy, but the
 end-to-end boundary is the inner ChaCha20-Poly1305 layer. That layer is what
@@ -49,12 +49,31 @@ The relay sees connection and routing metadata, including:
 - the host's register ID and the viewer's requested target ID;
 - pairing/session routing messages and peer roles;
 - SPAKE2 handshake messages, which do not contain the plaintext password;
-- ICE credentials and candidate strings exchanged for connectivity; and
+- ICE credentials and candidate strings exchanged for connectivity;
+- the TURN credentials it creates, when TURN is configured; and
 - whether the connection is active and when it closes.
 
 The relay can also drop, delay, reorder, or replay traffic that the protocol
 or transport does not reject. It can deny service, and it sees metadata even
 when TLS is enabled at the edge.
+
+## What the TURN provider can see
+
+TURN is off unless the relay operator configures it
+([setup](DEPLOYMENT.md#turn-optional)). When the direct path fails and a
+session uses it, the TURN provider (Cloudflare) carries the UDP traffic. It
+sees the network addresses of the computers, when they are connected, packet
+sizes, and traffic volume. It doesn't get the session keys, so it can't read
+the contents, but it can drop or delay traffic. An app can also contact the
+TURN server while looking for a path, so the provider may see its address
+even if the session ends up direct.
+
+The relay holds the TURN API token and never sends it to the apps. They get a
+short-lived credential for each pairing, which the relay revokes when the
+session ends. Pairing happens before the password is checked, so anyone who
+can reach an online host by its ID can get such a credential and use the
+operator's TURN traffic until it is revoked or expires. It gives no access to
+the host.
 
 ## What the relay cannot decrypt
 
@@ -129,7 +148,8 @@ installer, which OpenDesk skips, only shows a standard error box.
   opening. Endpoint malware, a modified binary, malicious Tauri/WebView code,
   and attackers with local access are outside the relay-only threat model.
 - The relay can deny service and learn traffic metadata. E2EE does not hide
-  peer IDs, timing, sizes, ICE candidates, or network addresses from it.
+  peer IDs, timing, sizes, ICE candidates, or network addresses from it. A TURN provider, if one is
+  configured, also learns addresses, timing, and volume.
 - TLS certificate validation and reverse-proxy configuration still matter for
   transport security. TLS does not replace the inner E2EE layer.
 - Host audio is the system output on macOS 14.6+, Windows, and Linux with a

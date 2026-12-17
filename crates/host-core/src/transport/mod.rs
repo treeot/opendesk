@@ -9,12 +9,14 @@ pub mod rate;
 mod recovery;
 pub mod relay;
 pub mod reliable;
+mod turn;
 
 pub use direct::{DirectTransport, FeedbackKeys};
 pub use rate::RateControl;
 pub use link::{LinkStatus, LossMeter, MediaPath, RttMeter};
 pub use ice::RelayIceSignaling;
 pub use relay::RelayTransport;
+pub use turn::agent_config;
 pub use reliable::{ReliableChannel, ReliableSender};
 
 use ice::{establish_ice, IceOutcome, IceSignaling};
@@ -25,7 +27,15 @@ use webrtc_ice::agent::agent_config::AgentConfig;
 /// Default ICE configuration. Google Public STUN provides server-reflexive
 /// candidates; deployments may replace `urls` with a self-hosted STUN server.
 pub fn default_agent_config() -> AgentConfig {
-    let mut config = AgentConfig::default();
+    let mut config = AgentConfig {
+        // Left empty, webrtc-ice gathers no host or reflexive candidates at
+        // all and a direct path can never form.
+        network_types: webrtc_ice::network_type::supported_network_types(),
+        // Tests connect a machine to itself, which a VPN with a kill switch
+        // only allows over loopback.
+        include_loopback: cfg!(test),
+        ..AgentConfig::default()
+    };
     if let Ok(url) = webrtc_ice::url::Url::parse_url("stun:stun.l.google.com:19302") {
         config.urls.push(url);
     }
@@ -100,7 +110,7 @@ impl<S> AnyTransport<S> {
     pub fn path(&self) -> MediaPath {
         match self {
             Self::Relay(_) => MediaPath::Relay,
-            Self::Direct(_) => MediaPath::Direct,
+            Self::Direct(transport) => transport.path,
         }
     }
 }
@@ -118,7 +128,8 @@ where
     }
 }
 
-/// Establish the direct path first and retain the relay as the fallback.
+/// Establish a UDP path first (direct, or through a TURN server when
+/// `agent_config` has one) and retain the relay as the fallback.
 ///
 /// Callers should pair over the relay, complete SPAKE2 and key confirmation,
 /// call this function, and only then start media: capture -> encode -> seal ->
@@ -136,12 +147,13 @@ where
     R: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     match establish_ice(agent_config, controlling, signaling, deadline).await {
-        IceOutcome::Nominated(conn) => {
-            log::info!("transport selected: direct");
-            AnyTransport::Direct(match feedback {
+        IceOutcome::Nominated(conn, path) => {
+            log::info!("transport selected: {}", path.as_str());
+            let transport = match feedback {
                 Some(keys) => DirectTransport::with_feedback(conn, keys),
                 None => DirectTransport::new(conn),
-            })
+            };
+            AnyTransport::Direct(transport.with_path(path))
         }
         IceOutcome::TimedOut => {
             log::info!("transport selected: relay (ICE timeout)");

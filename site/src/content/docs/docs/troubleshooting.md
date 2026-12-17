@@ -122,9 +122,24 @@ happening).
 ## The badge says Relayed
 
 A direct connection needs outbound UDP. Some corporate, hotel and mobile
-networks block it, and then the session goes through the relay. It's still
-end-to-end encrypted, only slower. The [browser viewer](/docs/browser-viewer/)
-is always relayed.
+networks block it, and some routers stop two computers from reaching each
+other even when UDP works.
+
+- **Relayed (UDP)** means the session goes through a TURN server.
+- **Relayed (TCP)** means it goes through the OpenDesk relay, which is
+  usually slower. Either UDP is blocked, or the relay has no
+  [TURN server set up](/docs/self-hosting/#turn).
+
+Both are still end-to-end encrypted. The
+[browser viewer](/docs/browser-viewer/) always uses the relay over TCP.
+
+## Using a VPN with a kill switch
+
+OpenDesk's traffic goes inside the VPN tunnel like any other app's. Direct
+and TURN connections need the VPN to allow UDP; otherwise the session uses
+the relay over TCP. If the VPN drops, the kill switch blocks everything,
+OpenDesk included. The viewer keeps retrying for about a minute and
+reconnects if the VPN comes back in that time. After that, connect again.
 
 ## No sound
 

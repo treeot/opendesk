@@ -1,4 +1,5 @@
-//! Direct UDP transport over a nominated ICE connection.
+//! UDP transport over a nominated ICE connection, peer to peer or through a
+//! TURN server.
 //!
 //! Sealed frames are split into datagrams (see [`super::recovery`]) and
 //! handed to a writer task that paces them at 1.5x the target bitrate, with
@@ -11,7 +12,7 @@
 
 use super::feedback::{self, Feedback};
 use super::pacer::Pacer;
-use super::link::{LossMeter, RttMeter};
+use super::link::{LossMeter, MediaPath, RttMeter};
 use super::rate::{AimdEstimator, PathSample, RateControl};
 use super::recovery::{fragment_message, ReceiveTracker, RecvStats, RetransmitRing, FRAG_HEADER_LEN, MAX_MESSAGE_LEN};
 use super::{Transport, TransportError, TransportReceiver, TransportSender};
@@ -71,17 +72,24 @@ pub struct DirectTransport {
     pub(crate) conn: Arc<dyn Conn + Send + Sync>,
     feedback: Option<FeedbackKeys>,
     silence: SilenceLimits,
+    /// [`MediaPath::Direct`] or [`MediaPath::Turn`]; only for display.
+    pub(super) path: MediaPath,
 }
 
 impl DirectTransport {
     /// A transport without feedback: paced sending and beta.4-compatible
     /// receiving, no retransmission or bitrate adaptation.
     pub(crate) fn new(conn: Arc<dyn Conn + Send + Sync>) -> Self {
-        Self { conn, feedback: None, silence: SilenceLimits::default() }
+        Self { conn, feedback: None, silence: SilenceLimits::default(), path: MediaPath::Direct }
     }
 
     pub(crate) fn with_feedback(conn: Arc<dyn Conn + Send + Sync>, keys: FeedbackKeys) -> Self {
-        Self { conn, feedback: Some(keys), silence: SilenceLimits::default() }
+        Self { conn, feedback: Some(keys), silence: SilenceLimits::default(), path: MediaPath::Direct }
+    }
+
+    pub(super) fn with_path(mut self, path: MediaPath) -> Self {
+        self.path = path;
+        self
     }
 
     #[cfg(test)]

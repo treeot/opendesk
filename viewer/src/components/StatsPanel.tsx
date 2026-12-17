@@ -1,5 +1,5 @@
 import type { LinkStats } from "../lib/api";
-import { codecName, formatBitrate, formatLoss, type StreamStats } from "../lib/stats";
+import { codecName, formatBitrate, formatLoss, pathLabel, type StreamStats } from "../lib/stats";
 
 interface StatsPanelProps {
   stream: StreamStats;
@@ -17,7 +17,7 @@ export default function StatsPanel({ stream, link, onClose }: StatsPanelProps) {
     ["Packet loss", link ? formatLoss(link.path, link.loss_pct) : "Not measured"],
     ["Codec", codecName(stream.codec)],
     ["Resolution", stream.width && stream.height ? `${stream.width}×${stream.height}` : "None yet"],
-    ["Connection", link ? (link.path === "direct" ? "Direct" : "Relayed") : "Not known yet"],
+    ["Connection", link ? pathLabel(link.path) : "Not known yet"],
   ];
   return (
     <section className="session-stats" aria-label="Session stats">

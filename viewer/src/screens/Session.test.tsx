@@ -18,7 +18,7 @@ const { onVirtualDisplaySupport, onVirtualDisplayAdded, onVirtualDisplayRefused,
   closeDecoder: vi.fn(),
   onAudioFrame: vi.fn(() => Promise.resolve(vi.fn())),
   onMonitorList: vi.fn<(handler: (payload: { monitors: { id: number; name: string; width: number; height: number; is_primary: boolean; is_virtual?: boolean }[] }) => void) => Promise<() => void>>(() => Promise.resolve(vi.fn())),
-  onLinkStats: vi.fn<(handler: (payload: { path: "direct" | "relay"; rtt_ms: number | null; loss_pct?: number | null }) => void) => Promise<() => void>>(() => Promise.resolve(vi.fn())),
+  onLinkStats: vi.fn<(handler: (payload: { path: "direct" | "turn" | "relay"; rtt_ms: number | null; loss_pct?: number | null }) => void) => Promise<() => void>>(() => Promise.resolve(vi.fn())),
   onFileOffer: vi.fn(() => Promise.resolve(vi.fn())),
   onFileProgress: vi.fn(() => Promise.resolve(vi.fn())),
   onFileDone: vi.fn(() => Promise.resolve(vi.fn())),
@@ -232,9 +232,11 @@ describe("Session viewer transport", () => {
     const report = onLinkStats.mock.calls[onLinkStats.mock.calls.length - 1][0];
     expect(view.container.querySelector(".session-toolbar__link")).toBeNull();
     act(() => report({ path: "relay", rtt_ms: null }));
-    expect(view.container.querySelector(".session-toolbar__link")!.textContent).toBe("Relayed·—");
+    expect(view.container.querySelector(".session-toolbar__link")!.textContent).toBe("Relayed (TCP)·—");
     act(() => report({ path: "relay", rtt_ms: 48 }));
-    expect(view.container.querySelector(".session-toolbar__link")!.textContent).toBe("Relayed·48 ms");
+    expect(view.container.querySelector(".session-toolbar__link")!.textContent).toBe("Relayed (TCP)·48 ms");
+    act(() => report({ path: "turn", rtt_ms: 30, loss_pct: 0 }));
+    expect(view.container.querySelector(".session-toolbar__link")!.textContent).toBe("Relayed (UDP)·30 ms");
     view.rerender(<Session remoteId="123" role="viewer" status="connecting" onDisconnect={vi.fn()} />);
     expect(view.container.querySelector(".session-toolbar__link")).toBeNull();
     view.rerender(<Session remoteId="123" role="viewer" status="in_session" onDisconnect={vi.fn()} />);
@@ -286,6 +288,12 @@ describe("Session viewer transport", () => {
     expect(panel.textContent).toContain("21 ms");
     expect(panel.textContent).toContain("2.5%");
     expect(panel.textContent).toContain("Direct");
+    act(() => report({ path: "turn", rtt_ms: 33, loss_pct: 1.5 }));
+    expect(panel.textContent).toContain("33 ms");
+    expect(panel.textContent).toContain("1.5%");
+    expect(panel.textContent).toContain("Relayed (UDP)");
+    act(() => report({ path: "relay", rtt_ms: 40 }));
+    expect(panel.textContent).toContain("Relayed (TCP)");
     // seq 1, codec 2 (HEVC), keyframe, 1280x720, then 100 bytes of frame.
     const frame = new Uint8Array(18 + 100);
     const header = new DataView(frame.buffer);

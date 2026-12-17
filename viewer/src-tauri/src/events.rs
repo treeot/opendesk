@@ -154,10 +154,10 @@ pub(crate) struct ViewerAuthEvent { pub(crate) session_password: bool }
 /// Something the host user should know about, shown as an info toast.
 #[derive(Serialize, Clone)]
 pub(crate) struct HostNoticeEvent { pub(crate) message: &'static str }
-/// The viewer's media path ("direct" or "relay"), its latest measured
+/// The viewer's media path ("direct", "turn" or "relay"), its latest measured
 /// round trip and packet loss. `rtt_ms` stays `None` until a real sample
 /// exists, and for hosts too old to report one; `loss_pct` is only measured
-/// on the direct path (the relay runs over TCP).
+/// on the UDP paths (the relay runs over TCP).
 #[derive(Serialize, Clone, Debug, PartialEq)]
 pub(crate) struct LinkStatsEvent { pub(crate) path: &'static str, pub(crate) rtt_ms: Option<u32>, pub(crate) loss_pct: Option<f32> }
 
@@ -304,6 +304,8 @@ mod tests {
         assert_eq!(LinkStatsEvent::new(&link, now).rtt_ms, Some(1));
         let direct = LinkStatus::new(MediaPath::Direct, Arc::new(RttMeter::default()));
         assert_eq!(serde_json::to_string(&LinkStatsEvent::new(&direct, now)).unwrap(), r#"{"path":"direct","rtt_ms":null,"loss_pct":null}"#);
+        let turn = LinkStatus::new(MediaPath::Turn, Arc::new(RttMeter::default()));
+        assert_eq!(LinkStatsEvent::new(&turn, now).path, "turn");
         let loss = Arc::new(host_core::transport::LossMeter::default());
         let direct = direct.with_loss(Arc::clone(&loss));
         loss.record(0.01234, now);

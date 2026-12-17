@@ -1,3 +1,5 @@
+import type { LinkPath } from "./api";
+
 /**
  * Rolling stream statistics for the session stats panel, measured from the
  * video frames as they arrive (before decoding). Pure, so it is unit-testable.
@@ -67,8 +69,18 @@ export function formatBitrate(bps: number): string {
   return `${bps} bps`;
 }
 
+/** Name of a media path. A path this build doesn't know is never passed off as Direct. */
+export function pathLabel(path: LinkPath): string {
+  switch (path) {
+    case "direct": return "Direct";
+    case "turn": return "Relayed (UDP)";
+    case "relay": return "Relayed (TCP)";
+    default: return "Unknown path";
+  }
+}
+
 /** Packet loss as shown: the relay runs over TCP, so it never loses packets. */
-export function formatLoss(path: "direct" | "relay", lossPct: number | null | undefined): string {
+export function formatLoss(path: LinkPath, lossPct: number | null | undefined): string {
   if (path === "relay") return "None (relay uses TCP)";
   if (lossPct === null || lossPct === undefined) return "Not measured";
   return `${lossPct.toFixed(1)}%`;

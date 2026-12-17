@@ -23,7 +23,8 @@ version is
    authentication is dropped.
 
 Screen video, sound and input use the media keys. Files and clipboard text
-use the data keys. Direct UDP and the relay carry the same sealed messages.
+use the data keys. Direct UDP, TURN and
+the relay carry the same sealed messages.
 
 TLS (`wss://`) protects the connection to the relay as well, but the
 end-to-end protection is the inner layer. That's what stops whoever runs the
@@ -39,6 +40,15 @@ relay from reading sessions.
 
 It can also drop, delay or refuse traffic, so it can stop a session from
 working.
+
+## What a TURN server can see
+
+If the relay's operator has [set up TURN](/docs/self-hosting/#turn), a
+session that can't connect directly may go through Cloudflare's TURN servers.
+Cloudflare then sees the IP addresses, timing and traffic volume, but not the
+contents. It may also see an app's address while the app looks for a path,
+even if the session ends up direct. The relay gives both apps a short-lived
+credential for each pairing and revokes it when the session ends.
 
 ## What the relay can't see
 

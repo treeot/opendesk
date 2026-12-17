@@ -7,7 +7,8 @@ The relay is one small service. It pairs a host and a viewer by ID and
 forwards their encrypted traffic. It never has the keys, so it can't read
 sessions, but it does see connection metadata (see the
 [security model](/docs/security/#what-the-relay-can-see)). Running your own
-means that metadata stays with you, and you aren't sharing the test relay's
+means that metadata stays with you (and Cloudflare, if you set up
+[TURN](#turn)), and you aren't sharing the test relay's
 limits with everyone else.
 
 ## What you need
@@ -72,9 +73,11 @@ URL per line, ending in `/ws`, and click **Save relay list**:
 wss://relay.example.com/ws
 ```
 
-OpenDesk tries them in order and uses the first one it can reach. Give the
-host and the viewer the same list. In the [browser viewer](/docs/browser-viewer/),
-set the same URL under **Relay**.
+Give the host and the viewer the same list. The host registers on the first
+relay that works, and the viewer asks all of them, so a relay that is down
+doesn't keep them apart. The [browser viewer](/docs/browser-viewer/) and
+invite links use one relay only: list your main relay first, and set that URL
+under **Relay** in the browser.
 
 Use `wss://` for any relay you reach over a network. Plain `ws://` still
 keeps the session encrypted, but anyone on the path can see which IDs connect
@@ -95,6 +98,7 @@ All optional, as environment variables on the relay.
 | `RELAY_SESSION_CONTROL_BURST` / `RELAY_SESSION_CONTROL_PER_SEC` | `64` / `16` | Control messages allowed per paired connection. |
 | `RELAY_MAX_RATE_ENTRIES` | `100000` | Most IPs tracked by each rate limiter. |
 | `RELAY_SWEEP_SECS` | `60` | How often expired IDs are cleared and the state file saved. |
+| `RELAY_TURN_KEY_ID` / `RELAY_TURN_KEY_API_TOKEN` | unset | Cloudflare TURN key and its API token. See [TURN](#turn). |
 
 **IDs.** The first host to register an ID owns it until it has been offline
 for the lease period. The state file stores a SHA-256 hash of each host's
@@ -113,3 +117,18 @@ To find a direct path, the apps ask Google's public STUN server
 (`stun.l.google.com:19302`) for their public address. STUN only helps
 discover addresses; it never carries session data. Changing it is a client
 setting in the source (`AgentConfig.urls` in host-core), not a relay option.
+
+## TURN
+
+Without TURN, a session that can't connect directly goes through your relay
+over TCP. If you set a Cloudflare TURN key, the desktop apps try UDP through
+Cloudflare's TURN servers first. The relay makes a short-lived credential for
+each pairing, sends it to both apps, and revokes it when the session ends.
+
+Set `RELAY_TURN_KEY_ID` and `RELAY_TURN_KEY_API_TOKEN` on the relay. The
+steps are in [TURN (optional)](https://github.com/treeot/opendesk/blob/main/docs/DEPLOYMENT.md#turn-optional).
+
+TURN doesn't help on networks that block UDP, or in the
+[browser viewer](/docs/browser-viewer/). Both still use the relay over TCP.
+Cloudflare can't read the sessions, but it sees IP addresses, timing and
+traffic volume.

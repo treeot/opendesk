@@ -42,8 +42,8 @@ same relay the host uses, and it must start with `wss://`.
 
 ## What doesn't, yet
 
-- **Always relayed.** Browsers can't join the direct UDP path, so the session
-  always goes through the relay. It's still end-to-end encrypted, but
+- **Always relayed.** The browser viewer doesn't use the direct or TURN paths,
+  so the session always goes through the relay over TCP. It's still end-to-end encrypted, but
   usually slower than the app's direct connection.
 - **It can't host.** You can control a computer from the browser, not share
   the browser's own screen.

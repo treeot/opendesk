@@ -194,6 +194,9 @@ pub const DEAD_PEER_TIMEOUT: Duration = Duration::from_secs(45);
 /// until the request is answered: a minute is enough to notice the prompt
 /// and walk over, without locking the host out for long when nobody is there.
 pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(60);
+/// What a viewer allows on top of [`APPROVAL_TIMEOUT`] for the host to start
+/// ICE: opening the capture, or a virtual display on a headless host.
+const ICE_START_GRACE: Duration = Duration::from_secs(10);
 /// How long capture may stay down mid-session (display unplugged or asleep,
 /// permission revoked) while it is restarted. Past that the session ends and
 /// the viewer is told the host cannot share its screen.
@@ -561,11 +564,13 @@ pub struct SessionGates {
     /// Host-side recording of what the session sends. When set, the viewer
     /// is told the session is being recorded.
     pub recording: Option<crate::recording::RecordingTap>,
+    /// TURN servers the relay sent with this pairing.
+    pub ice_servers: Vec<protocol::control::IceServer>,
 }
 
 impl Default for SessionGates {
     fn default() -> Self {
-        Self { control: Arc::new(AtomicBool::new(true)), audio: Arc::new(AtomicBool::new(true)), audit: None, refusal: None, idle_timeout: None, recording: None }
+        Self { control: Arc::new(AtomicBool::new(true)), audio: Arc::new(AtomicBool::new(true)), audit: None, refusal: None, idle_timeout: None, recording: None, ice_servers: Vec::new() }
     }
 }
 
@@ -813,7 +818,7 @@ where
         signaling,
         relay,
         Some(transport::FeedbackKeys::derive(&shared, true)),
-        transport::default_agent_config(),
+        transport::agent_config(&gates.ice_servers),
         Duration::from_secs(3),
     )
     .await;
@@ -1945,16 +1950,17 @@ pub async fn run_viewer_session_with_monitors_and_auth_code<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let result = run_viewer_session_inner(ws, password, ice_session, frame_sink, input_rx, data_ready, monitor_sink, audio_sink, None, auth_code, SessionTimings::default()).await;
+    let result = run_viewer_session_inner(ws, password, ice_session, &[], frame_sink, input_rx, data_ready, monitor_sink, audio_sink, None, auth_code, SessionTimings::default()).await;
     result.map_err(viewer_session_error)
 }
 
 /// Like [`run_viewer_session_with_monitors_and_auth_code`], plus a sink for
 /// per-monitor aux video streams (multi-monitor windows). Each item is
 /// `(monitor id, video plaintext)`; the id matches a `MonitorStreamOpened`.
+/// `ice_servers` are the TURN servers from this pairing's `Paired`.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_viewer_session_with_aux<S>(
-    ws: WebSocketStream<S>, password: &str, ice_session: &str,
+    ws: WebSocketStream<S>, password: &str, ice_session: &str, ice_servers: &[protocol::control::IceServer],
     frame_sink: tokio::sync::mpsc::Sender<Vec<u8>>,
     input_rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
     data_ready: Option<oneshot::Sender<DataHandle>>,
@@ -1966,13 +1972,13 @@ pub async fn run_viewer_session_with_aux<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let result = run_viewer_session_inner(ws, password, ice_session, frame_sink, input_rx, data_ready, monitor_sink, audio_sink, aux_frame_sink, auth_code, SessionTimings::default()).await;
+    let result = run_viewer_session_inner(ws, password, ice_session, ice_servers, frame_sink, input_rx, data_ready, monitor_sink, audio_sink, aux_frame_sink, auth_code, SessionTimings::default()).await;
     result.map_err(viewer_session_error)
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn run_viewer_session_inner<S>(
-    ws: WebSocketStream<S>, password: &str, ice_session: &str,
+    ws: WebSocketStream<S>, password: &str, ice_session: &str, ice_servers: &[protocol::control::IceServer],
     frame_sink: tokio::sync::mpsc::Sender<Vec<u8>>,
     input_rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
     data_ready: Option<oneshot::Sender<DataHandle>>,
@@ -2027,16 +2033,20 @@ where
         }
     }));
 
-    let signaling: RelayIceSignaling<S> = RelayIceSignaling::new(sender.clone(), ice_rx, ice_session);
+    let mut signaling: RelayIceSignaling<S> = RelayIceSignaling::new(sender.clone(), ice_rx, ice_session);
     let relay: RelayTransport<S> = RelayTransport::new(sender.clone(), reliable.take_media_rx().ok_or_else(|| "media receiver unavailable".to_owned())?);
-    let establish = transport::establish(
-        VIEWER_ICE_CONTROLLING,
-        signaling,
-        relay,
-        Some(transport::FeedbackKeys::derive(&shared, false)),
-        transport::default_agent_config(),
-        Duration::from_secs(3),
-    );
+    let establish = async {
+        signaling.wait_for_peer(timings.approval + ICE_START_GRACE).await;
+        transport::establish(
+            VIEWER_ICE_CONTROLLING,
+            signaling,
+            relay,
+            Some(transport::FeedbackKeys::derive(&shared, false)),
+            transport::agent_config(ice_servers),
+            Duration::from_secs(3),
+        )
+        .await
+    };
     let transport = tokio::select! {
         biased;
         Some(code) = rejected_rx.recv() => return Err(rejection_error(&code)),
@@ -2058,7 +2068,7 @@ where
     }
 
     // The relay carries no feedback, so the viewer measures its round trip
-    // itself. A direct path reports RTT through UDP feedback instead.
+    // itself. The UDP paths report RTT through UDP feedback instead.
     let relay_ping = (path == transport::MediaPath::Relay).then_some(RELAY_PING_INTERVAL);
     let host_control = HostControl { sender: reliable.sender(), sealer: Arc::clone(&control_sealer), relay_ping };
     run_viewer_media_loop_with_control(transport_tx, transport_rx, frame_sink, input_rx, sealer, opener, control_plain_rx, rejected_rx, monitor_sink, audio_sink, aux_frame_sink, Some(host_control), timings.dead_peer).await
@@ -3364,7 +3374,7 @@ mod tests {
             let (frame_tx, frames) = mpsc::channel(64);
             let (input, input_rx) = mpsc::channel(4);
             let task = tokio::spawn(async move {
-                run_viewer_session_inner(ws, PASSWORD, SESSION, frame_tx, input_rx, None, None, None, None, None, timings)
+                run_viewer_session_inner(ws, PASSWORD, SESSION, &[], frame_tx, input_rx, None, None, None, None, None, timings)
                     .await
                     .map_err(viewer_session_error)
             });
@@ -3389,7 +3399,7 @@ mod tests {
             let (_input, input_rx) = mpsc::channel(4);
             let (ready_tx, ready_rx) = oneshot::channel();
             let viewer = tokio::spawn(async move {
-                run_viewer_session_inner(viewer_ws, PASSWORD, SESSION, frame_tx, input_rx, Some(ready_tx), None, None, None, None, timings).await
+                run_viewer_session_inner(viewer_ws, PASSWORD, SESSION, &[], frame_tx, input_rx, Some(ready_tx), None, None, None, None, timings).await
             });
             let handle = timeout(Duration::from_secs(20), ready_rx).await.unwrap().unwrap();
             let first = timeout(Duration::from_secs(20), frames.recv()).await.unwrap().unwrap();
@@ -3414,14 +3424,15 @@ mod tests {
 
         #[tokio::test(flavor = "multi_thread")]
         async fn relayed_viewer_measures_the_rtt_through_the_host() {
-            let timings = SessionTimings::default();
+            // This relay drops ICE, so the viewer waits out `approval` first.
+            let timings = SessionTimings { approval: Duration::from_secs(1), ..SessionTimings::default() };
             let (_relay, host_ws, viewer_ws) = TestRelay::start_with(Duration::from_secs(3600), false).await;
             let host = spawn_host(host_ws, timings, None);
             let (frame_tx, mut frames) = mpsc::channel(64);
             let (_input, input_rx) = mpsc::channel(4);
             let (ready_tx, ready_rx) = oneshot::channel();
             let viewer = tokio::spawn(async move {
-                run_viewer_session_inner(viewer_ws, PASSWORD, SESSION, frame_tx, input_rx, Some(ready_tx), None, None, None, None, timings).await
+                run_viewer_session_inner(viewer_ws, PASSWORD, SESSION, &[], frame_tx, input_rx, Some(ready_tx), None, None, None, None, timings).await
             });
             let handle = timeout(Duration::from_secs(20), ready_rx).await.unwrap().unwrap();
             let rtt = timeout(Duration::from_secs(5), async {
@@ -3598,7 +3609,7 @@ mod tests {
             let (monitor_tx, mut monitor_rx) = mpsc::channel(64);
             let (_input, input_rx) = mpsc::channel(4);
             let viewer = tokio::spawn(async move {
-                run_viewer_session_inner(viewer_ws, PASSWORD, SESSION, frame_tx, input_rx, None, Some(monitor_tx), None, None, None, timings).await
+                run_viewer_session_inner(viewer_ws, PASSWORD, SESSION, &[], frame_tx, input_rx, None, Some(monitor_tx), None, None, None, timings).await
             });
             let told = timeout(Duration::from_secs(20), async {
                 while let Some(body) = monitor_rx.recv().await {
@@ -3730,7 +3741,7 @@ mod tests {
             let (monitor_tx, mut monitor_lists) = mpsc::channel(4);
             let (_input, input_rx) = mpsc::channel(4);
             let viewer = tokio::spawn(async move {
-                run_viewer_session_inner(viewer_ws, PASSWORD, SESSION, frame_tx, input_rx, None, Some(monitor_tx), None, None, None, timings).await
+                run_viewer_session_inner(viewer_ws, PASSWORD, SESSION, &[], frame_tx, input_rx, None, Some(monitor_tx), None, None, None, timings).await
             });
             let list = |body: Vec<u8>| match Control::from_bytes(&body) {
                 Some(Control::MonitorList { monitors }) => monitors,
@@ -3796,7 +3807,7 @@ mod tests {
                 let (ready_tx, ready_rx) = oneshot::channel();
                 let viewer = tokio::spawn(async move {
                     let _input = input;
-                    run_viewer_session_inner(viewer_ws, PASSWORD, SESSION, frame_tx, input_rx, Some(ready_tx), Some(monitor_tx), None, None, None, timings)
+                    run_viewer_session_inner(viewer_ws, PASSWORD, SESSION, &[], frame_tx, input_rx, Some(ready_tx), Some(monitor_tx), None, None, None, timings)
                         .await
                         .map_err(viewer_session_error)
                 });
@@ -3968,6 +3979,29 @@ mod tests {
             viewer.task.abort();
         }
 
+        /// The ICE attempt lasts 3 s, so a viewer that started it before the
+        /// host user answered would already be on the relay by now.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn direct_path_survives_a_slow_approval() {
+            let timings = SessionTimings::default();
+            let (_relay, host_ws, viewer_ws) = TestRelay::start(Duration::from_secs(3600)).await;
+            let host = spawn_host_approving(host_ws, timings, None, || async {
+                tokio::time::sleep(Duration::from_secs(4)).await;
+                true
+            });
+            let (frame_tx, mut frames) = mpsc::channel(64);
+            let (_input, input_rx) = mpsc::channel(4);
+            let (ready_tx, ready_rx) = oneshot::channel();
+            let viewer = tokio::spawn(async move {
+                run_viewer_session_inner(viewer_ws, PASSWORD, SESSION, &[], frame_tx, input_rx, Some(ready_tx), None, None, None, None, timings).await
+            });
+            let handle = timeout(Duration::from_secs(20), ready_rx).await.unwrap().unwrap();
+            assert_eq!(handle.link.path, transport::MediaPath::Direct);
+            timeout(Duration::from_secs(20), frames.recv()).await.unwrap().unwrap();
+            host.abort();
+            viewer.abort();
+        }
+
         type AuditLog = Arc<Mutex<Vec<crate::audit::AuditEvent>>>;
 
         fn spawn_host_with_gates(ws: WebSocketStream<DuplexStream>, gates: impl FnOnce(SessionGates) -> SessionGates, asked: oneshot::Sender<()>) -> (JoinHandle<SessionResult<()>>, AuditLog) {
@@ -4016,7 +4050,7 @@ mod tests {
             let (_input, input_rx) = mpsc::channel(4);
             let (monitor_tx, mut monitor_rx) = mpsc::channel(64);
             let viewer = tokio::spawn(async move {
-                run_viewer_session_inner(viewer_ws, PASSWORD, SESSION, frame_tx, input_rx, None, Some(monitor_tx), None, None, None, SessionTimings::default())
+                run_viewer_session_inner(viewer_ws, PASSWORD, SESSION, &[], frame_tx, input_rx, None, Some(monitor_tx), None, None, None, SessionTimings::default())
                     .await
                     .map_err(viewer_session_error)
             });

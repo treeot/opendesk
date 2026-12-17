@@ -1,7 +1,7 @@
 //! What the viewer shows about the media path: which transport carries the
 //! session and the latest round trip measured on it.
 //!
-//! On the direct path the RTT comes from the UDP feedback channel (the host
+//! On the UDP paths (direct and TURN) the RTT comes from the UDP feedback channel (the host
 //! measures it and sends it in every sender report). On the relay it comes
 //! from sealed `Control::Ping`/`Pong` frames. Peers without either never
 //! produce a sample, and the RTT stays unknown.
@@ -17,7 +17,11 @@ const RTT_LIMIT: Duration = Duration::from_secs(10);
 /// The transport carrying a session's media.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaPath {
+    /// UDP between the peers.
     Direct,
+    /// UDP through a TURN server.
+    Turn,
+    /// TCP through the relay.
     Relay,
 }
 
@@ -25,6 +29,7 @@ impl MediaPath {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Direct => "direct",
+            Self::Turn => "turn",
             Self::Relay => "relay",
         }
     }
