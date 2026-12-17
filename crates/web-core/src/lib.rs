@@ -705,6 +705,7 @@ mod tests {
                 session: "s1".into(),
                 peer_role: "viewer".into(),
                 peer_id: "123456789".into(),
+                ice_servers: Vec::new(),
             }
             .to_bytes(),
         )

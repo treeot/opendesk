@@ -1,6 +1,7 @@
 use crate::ratemap::RateMap;
 use axum::extract::ws::CloseFrame;
 use dashmap::{mapref::entry::Entry, DashMap};
+use protocol::control::IceServer;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::net::IpAddr;
@@ -67,7 +68,16 @@ pub type CloseOutbound = watch::Sender<Option<CloseFrame>>;
 
 /// Delivered to a parked host once a viewer takes its registration: the
 /// viewer's own sender, so the host can start forwarding its traffic there.
-pub type PeerNotify = oneshot::Sender<(Outbound, CloseOutbound, String)>;
+pub type PeerNotify = oneshot::Sender<PairedViewer>;
+
+pub struct PairedViewer {
+    pub tx: Outbound,
+    pub close_tx: CloseOutbound,
+    pub peer_id: String,
+    /// The session's TURN servers (often none), sent once the viewer's task
+    /// has queued the host's `paired`. Dropped if that task gave up.
+    pub ice_rx: oneshot::Receiver<Vec<IceServer>>,
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Registration {

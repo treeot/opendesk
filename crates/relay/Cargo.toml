@@ -20,7 +20,12 @@ axum = { version = "0.8", features = ["ws"] }
 # Already in the tree through axum. Used directly for the accept loop, which
 # needs hyper's header read timeout that axum::serve does not expose.
 hyper = { version = "1", features = ["server", "http1"] }
-hyper-util = { version = "0.1", features = ["tokio", "service"] }
+hyper-util = { version = "0.1", features = ["tokio", "service", "client-legacy", "http1"] }
+# HTTPS client for Cloudflare's TURN API. ring as in host-core. The CA roots
+# are compiled in because the runtime image has no certificate store.
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "ring", "tls12", "webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+http-body-util = "0.1"
 tower = { version = "0.5", default-features = false, features = ["util"] }
 dashmap = "6"
 serde = { workspace = true }

@@ -14,6 +14,11 @@ services:
       RUST_LOG: ${RUST_LOG:-info}
       # Keeps ID ownership across restarts.
       RELAY_STATE_FILE: /data/state.json
+      # Optional Cloudflare TURN; see docs/DEPLOYMENT.md. Off while blank.
+      RELAY_TURN_KEY_ID: ${RELAY_TURN_KEY_ID:-}
+      RELAY_TURN_KEY_API_TOKEN: ${RELAY_TURN_KEY_API_TOKEN:-}
+      RELAY_TURN_TTL_SECS: ${RELAY_TURN_TTL_SECS:-}
+      RELAY_TURN_MAX_SESSIONS: ${RELAY_TURN_MAX_SESSIONS:-}
     volumes:
       - relay_data:/data
     expose:

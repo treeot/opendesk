@@ -87,6 +87,9 @@ Unknown `RELAY_*` variables are logged as a warning, which catches typos.
 | `RELAY_SWEEP_SECS` | `60` | How often expired IDs and idle rate limits are removed and the state file is saved. |
 | `RELAY_SHUTDOWN_GRACE_SECS` | `8` | On SIGTERM or Ctrl-C, how long to wait for open connections to close before exiting. |
 | `RELAY_METRICS_ADDR` | unset | Address and port for a Prometheus `/metrics` endpoint, such as `0.0.0.0:9100`. Off when unset. |
+| `RELAY_TURN_KEY_ID` / `RELAY_TURN_KEY_API_TOKEN` | unset | Cloudflare TURN key and its API token. Set both or neither; see [TURN](#turn-optional). |
+| `RELAY_TURN_TTL_SECS` | `43200` (12 hours) | Lifetime of each session's TURN credentials, at most `172800` (48 hours). |
+| `RELAY_TURN_MAX_SESSIONS` | `100` | Most sessions holding TURN credentials at once. Further sessions connect without TURN. |
 
 **Client addresses behind a proxy.** Per-IP limits and logs use the client's
 address. When a connection comes from a trusted proxy, the relay takes the
@@ -146,6 +149,9 @@ On a bare host, `127.0.0.1:9100` keeps it local.
 | `relay_pairings_total` | counter | Viewers paired with a host. |
 | `relay_relayed_bytes_total` | counter | Bytes forwarded between paired peers. |
 | `relay_rejected_total{stage, reason}` | counter | Connections refused or dropped. `stage` is `connection` (capacity, rate limits, handshake or idle timeouts) or `pairing` (the error code sent to the app, such as `id_taken` or `peer_unavailable`, or `pair_timeout`). |
+| `relay_turn_minted_total` | counter | Pairings given TURN credentials. |
+| `relay_turn_failed_total` | counter | Pairings without TURN because Cloudflare's API failed, or had just failed repeatedly. |
+| `relay_turn_limited_total` | counter | Pairings without TURN because of `RELAY_TURN_MAX_SESSIONS` or the per-IP limit. |
 
 Without the endpoint, the logs carry the same events: one line per
 connection event with `event=` and `reason=` fields, and an `event=stats`
@@ -154,7 +160,11 @@ line each `RELAY_SWEEP_SECS` when the connection or ID count has changed.
 ## Clients
 
 In the app's home screen, **Relay regions** takes one WebSocket URL per line,
-including `/ws`; clients try them in order. The default development value is
+including `/ws`. Give every device the same list. A host registers on the
+first relay in the list that works, and a viewer asks all of them at once, so
+they find each other even when one relay is down or only one of them can
+reach it. The browser viewer and invite links use a single relay, so put the
+main one first. The default development value is
 `ws://127.0.0.1:8080/ws` (`cargo run -p relay`).
 
 ## STUN
@@ -168,6 +178,39 @@ UDP path or the OpenDesk relay fallback.
 To control candidate discovery yourself, substitute a self-hosted STUN URL in
 the host-core `AgentConfig.urls` configuration. That setting lives in the
 client code, not in a relay environment variable.
+
+## TURN (optional)
+
+When two devices can't reach each other directly, their traffic goes through
+the relay over TCP. With a Cloudflare TURN key, the relay also gives each
+session a UDP path through Cloudflare's network, which usually has less delay
+than the relay when the relay is far away or the connection drops packets.
+Only UDP TURN is offered; on a network that blocks UDP, sessions use the relay
+as before.
+
+1. In the Cloudflare dashboard, open **Realtime**, then **TURN Server**, and
+   create a TURN key. Copy its key ID and API token.
+2. Set `RELAY_TURN_KEY_ID` and `RELAY_TURN_KEY_API_TOKEN` on the relay (in
+   `.env` for Compose) and restart it. The relay needs outbound HTTPS to
+   `rtc.live.cloudflare.com`.
+
+The token stays on the relay. For each pairing the relay requests new
+credentials, sends them to both devices, and revokes them when the session
+ends. If it can't revoke them, they expire after `RELAY_TURN_TTL_SECS`. A
+session that outlasts that time may lose its TURN path. If Cloudflare doesn't
+answer within 1.5 seconds the session starts without TURN, and after three
+failures in a row the relay stops asking for 30 seconds.
+
+Cloudflare includes 1,000 GB a month at no charge, shared with its Realtime
+SFU, then bills $0.05 per GB sent to clients. Anyone who can reach your relay
+can pair two devices of their own and use that allowance. The relay gives
+credentials to at most `RELAY_TURN_MAX_SESSIONS` sessions at once, and to
+about 20 pairings a minute from one viewer address. Neither setting limits how
+much data a session sends, so keep the session cap near what you need and set
+up billing alerts in Cloudflare.
+
+Cloudflare sees both devices' IP addresses, timing and traffic volume. It
+never sees session contents, which are end-to-end encrypted.
 
 ## Operations and security
 

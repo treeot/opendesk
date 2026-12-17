@@ -32,7 +32,16 @@ pub const ERROR_INVALID_CONTROL: &str = "invalid_control";
 pub enum Control {
     Register { peer_id: String, token: String, ver: u32 },
     Connect { target: String, peer_id: String, ver: u32 },
-    Paired { session: String, peer_role: String, peer_id: String },
+    /// Relay → both peers once bridged. `ice_servers` holds TURN servers with
+    /// short-lived credentials when the relay has TURN configured. Older
+    /// relays never send it and older apps ignore it.
+    Paired {
+        session: String,
+        peer_role: String,
+        peer_id: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ice_servers: Vec<IceServer>,
+    },
     Ice { session: String, cand: String },
     Error { code: String },
     Bye { session: String },
@@ -246,6 +255,23 @@ pub const VIRTUAL_DISPLAY_UNKNOWN: &str = "unknown_display";
 /// The host can only remove its newest virtual display (Windows).
 pub const VIRTUAL_DISPLAY_NOT_NEWEST: &str = "not_newest";
 
+/// A STUN or TURN server, in the shape of WebRTC's `RTCIceServer`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IceServer {
+    pub urls: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential: Option<String>,
+}
+
+// Written by hand so a logged control frame never leaks the credential.
+impl std::fmt::Debug for IceServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IceServer").field("urls", &self.urls).finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MonitorInfo {
     pub id: u32,
@@ -299,7 +325,16 @@ mod tests {
 
     #[test]
     fn paired_with_peer_id_roundtrips() {
-        let c = Control::Paired { session: "s1".into(), peer_role: "host".into(), peer_id: "987654321".into() };
+        let c = Control::Paired { session: "s1".into(), peer_role: "host".into(), peer_id: "987654321".into(), ice_servers: Vec::new() };
+        assert!(!String::from_utf8(c.to_bytes()).unwrap().contains("ice_servers"));
+        assert_eq!(Control::from_bytes(&c.to_bytes()), Some(c));
+    }
+
+    #[test]
+    fn paired_carries_turn_servers_without_printing_credentials() {
+        let server = IceServer { urls: vec!["turn:turn.example.com:3478?transport=udp".into()], username: Some("user".into()), credential: Some("s3cret".into()) };
+        let c = Control::Paired { session: "s1".into(), peer_role: "host".into(), peer_id: "987654321".into(), ice_servers: vec![server] };
+        assert!(!format!("{c:?}").contains("s3cret"));
         assert_eq!(Control::from_bytes(&c.to_bytes()), Some(c));
     }
 

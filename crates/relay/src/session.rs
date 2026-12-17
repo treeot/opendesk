@@ -1,5 +1,5 @@
-use crate::registry::{CloseOutbound, Outbound, Registration, Registry};
-use protocol::{control::Control, frame, Tag};
+use crate::registry::{CloseOutbound, Outbound, PairedViewer, Registration, Registry};
+use protocol::{control::{Control, IceServer}, frame, Tag};
 use tokio::sync::oneshot;
 
 pub const SUPPORTED_VERSION: u32 = 1;
@@ -48,9 +48,10 @@ fn hex_value(byte: u8) -> Option<u8> {
 pub enum Bridge {
     /// This connection is a host that just parked its sender. Resolves to
     /// the viewer's sender once a matching `connect` takes it.
-    HostRegistered { peer_id: String, notify_rx: oneshot::Receiver<(Outbound, CloseOutbound, String)> },
-    /// This connection is a viewer bridged to the given host sender.
-    ViewerPaired { host_tx: Outbound, host_close_tx: CloseOutbound, requester_id: String },
+    HostRegistered { peer_id: String, notify_rx: oneshot::Receiver<PairedViewer> },
+    /// This connection is a viewer bridged to the given host sender. The host
+    /// holds its traffic until `ice_tx` delivers the session's TURN servers.
+    ViewerPaired { host_tx: Outbound, host_close_tx: CloseOutbound, requester_id: String, ice_tx: oneshot::Sender<Vec<IceServer>> },
     /// This connection asked which IDs are online. The relay answers and closes
     /// it; no pairing happens.
     Presence { online: Vec<String> },
@@ -80,8 +81,9 @@ pub fn classify(msg: &[u8], me: Outbound, me_close_tx: CloseOutbound, reg: &Regi
             if !valid_peer_id(&target) || !valid_peer_id(&peer_id) || ver != SUPPORTED_VERSION { return Err(ClassifyError::InvalidConnect); }
             if !reg.allow_connect(source, &target) { return Err(ClassifyError::ConnectRateLimited); }
             let (host_tx, host_close_tx, notify) = reg.take(&target).ok_or(ClassifyError::PeerUnavailable)?;
-            let _ = notify.send((me, me_close_tx, peer_id.clone()));
-            Ok(Bridge::ViewerPaired { host_tx, host_close_tx, requester_id: peer_id })
+            let (ice_tx, ice_rx) = oneshot::channel();
+            let _ = notify.send(PairedViewer { tx: me, close_tx: me_close_tx, peer_id: peer_id.clone(), ice_rx });
+            Ok(Bridge::ViewerPaired { host_tx, host_close_tx, requester_id: peer_id, ice_tx })
         }
         Control::Presence { ids } => {
             // Bounded and valid-only, so this cannot scan the ID space: each
@@ -109,13 +111,14 @@ pub fn error_frame(code: &str) -> Vec<u8> {
 }
 
 /// Builds the `paired` Control frame sent to each side once bridged.
-pub fn paired_frame(peer_role: &str, peer_id: &str) -> Vec<u8> {
+pub fn paired_frame(peer_role: &str, peer_id: &str, ice_servers: &[IceServer]) -> Vec<u8> {
     frame::wrap(
         Tag::Control,
         &Control::Paired {
             session: "s1".into(),
             peer_role: peer_role.into(),
             peer_id: peer_id.into(),
+            ice_servers: ice_servers.to_vec(),
         }
         .to_bytes(),
     )
@@ -128,11 +131,11 @@ mod tests {
 
     #[test]
     fn pairing_frame_carries_requester_id() {
-        let bytes = paired_frame("host", "viewer-1");
+        let bytes = paired_frame("host", "viewer-1", &[]);
         let (tag, body) = frame::unwrap(&bytes).unwrap();
         assert_eq!(tag, Tag::Control);
         assert_eq!(Control::from_bytes(body), Some(Control::Paired {
-            session: "s1".into(), peer_role: "host".into(), peer_id: "viewer-1".into(),
+            session: "s1".into(), peer_role: "host".into(), peer_id: "viewer-1".into(), ice_servers: Vec::new(),
         }));
     }
 

@@ -76,3 +76,5 @@ vigem-client = "0.1.4"
 relay = { path = "../relay" }
 tokio = { workspace = true, features = ["full", "test-util"] }
 tokio-tungstenite = "0.30"
+# TURN server for the transport tests; the version webrtc-ice uses.
+turn = "0.17"

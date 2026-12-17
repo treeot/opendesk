@@ -4,6 +4,7 @@
 
 use crate::client_ip::{TrustedProxies, DEFAULT_TRUSTED_PROXIES};
 use crate::registry::RegistryConfig;
+use crate::turn::TurnConfig;
 use crate::RelayConfig;
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -14,6 +15,10 @@ const DEFAULT_MAX_CONNECTIONS_PER_IP: usize = 50;
 /// Under Docker's default 10 s stop timeout, so sessions get their close
 /// frames and the state file is saved before a SIGKILL.
 const DEFAULT_SHUTDOWN_GRACE_SECS: u64 = 8;
+const DEFAULT_TURN_TTL_SECS: u64 = 12 * 3600;
+/// Cloudflare refuses a longer credential lifetime.
+const MAX_TURN_TTL_SECS: u64 = 48 * 3600;
+const DEFAULT_TURN_MAX_SESSIONS: usize = 100;
 
 /// Every variable the relay reads, so a typo can be pointed out.
 const KNOWN: &[&str] = &[
@@ -24,6 +29,7 @@ const KNOWN: &[&str] = &[
     "RELAY_MAX_RATE_ENTRIES", "RELAY_CONNECT_BURST", "RELAY_CONNECT_REFILL_SECS", "RELAY_NEW_ID_BURST",
     "RELAY_NEW_ID_REFILL_SECS", "RELAY_STATE_FILE", "RELAY_MAX_CONNECTIONS", "RELAY_MAX_CONNECTIONS_PER_IP",
     "RELAY_TRUSTED_PROXIES", "RELAY_SHUTDOWN_GRACE_SECS", "RELAY_METRICS_ADDR",
+    "RELAY_TURN_KEY_ID", "RELAY_TURN_KEY_API_TOKEN", "RELAY_TURN_TTL_SECS", "RELAY_TURN_MAX_SESSIONS",
 ];
 
 /// Validated relay settings.
@@ -34,6 +40,8 @@ pub struct Settings {
     pub(crate) max_connections: usize,
     pub(crate) max_connections_per_ip: usize,
     pub(crate) proxies: TrustedProxies,
+    /// `None` leaves TURN off.
+    pub(crate) turn: Option<TurnConfig>,
     port: u16,
     shutdown_grace: Duration,
     metrics_addr: Option<SocketAddr>,
@@ -123,12 +131,15 @@ impl Settings {
             Err(_) => { env.errors.push(format!("RELAY_METRICS_ADDR must be an address and port such as 127.0.0.1:9100, got {value:?}")); None }
         });
 
+        let turn = env.turn();
+
         let settings = Self {
             relay,
             registry,
             max_connections: env.usize("RELAY_MAX_CONNECTIONS", DEFAULT_MAX_CONNECTIONS),
             max_connections_per_ip: env.usize("RELAY_MAX_CONNECTIONS_PER_IP", DEFAULT_MAX_CONNECTIONS_PER_IP),
             proxies,
+            turn,
             port,
             shutdown_grace: env.secs("RELAY_SHUTDOWN_GRACE_SECS", Duration::from_secs(DEFAULT_SHUTDOWN_GRACE_SECS)),
             metrics_addr,
@@ -148,6 +159,12 @@ impl Settings {
     /// How long a new connection has to finish its HTTP request and send its
     /// first WebSocket message.
     pub fn handshake_timeout(&self) -> Duration { self.relay.handshake_timeout }
+
+    /// Points the TURN API at a local mock server. For tests only.
+    #[doc(hidden)]
+    pub fn set_turn_api_base(&mut self, base: &str) {
+        if let Some(turn) = &mut self.turn { turn.api_base = base.to_owned(); }
+    }
 }
 
 impl Default for Settings {
@@ -174,6 +191,25 @@ impl Env<'_> {
     fn secs(&mut self, name: &str, default: Duration) -> Duration {
         // Ten years: far beyond any sensible value, and safe to add to an Instant.
         Duration::from_secs(self.bounded(name, default.as_secs(), 10 * 365 * 24 * 3600))
+    }
+
+    /// The Cloudflare TURN key, if both halves are set. Problems are reported
+    /// without the values: either variable may hold the secret by mistake.
+    fn turn(&mut self) -> Option<TurnConfig> {
+        let ttl_secs = self.bounded("RELAY_TURN_TTL_SECS", DEFAULT_TURN_TTL_SECS, MAX_TURN_TTL_SECS);
+        let max_sessions = self.usize("RELAY_TURN_MAX_SESSIONS", DEFAULT_TURN_MAX_SESSIONS);
+        let (key_id, token) = match (self.raw("RELAY_TURN_KEY_ID"), self.raw("RELAY_TURN_KEY_API_TOKEN")) {
+            (None, None) => return None,
+            (Some(key_id), Some(token)) => (key_id, token),
+            (key_id, _) => {
+                let (set, missing) = if key_id.is_some() { ("RELAY_TURN_KEY_ID", "RELAY_TURN_KEY_API_TOKEN") } else { ("RELAY_TURN_KEY_API_TOKEN", "RELAY_TURN_KEY_ID") };
+                self.errors.push(format!("{set} is set but {missing} is not; set both to enable TURN, or neither"));
+                return None;
+            }
+        };
+        if !crate::turn::url_safe(&key_id) { self.errors.push("RELAY_TURN_KEY_ID must be the key's ID from the Cloudflare dashboard (letters and digits)".into()); return None; }
+        if !token.bytes().all(|byte| byte.is_ascii_graphic()) { self.errors.push("RELAY_TURN_KEY_API_TOKEN contains spaces or other characters a token can't have".into()); return None; }
+        Some(TurnConfig::new(key_id, token, ttl_secs, max_sessions))
     }
 
     /// A whole number from 1 to `max`. Zero is refused rather than read as
@@ -236,6 +272,33 @@ mod tests {
         for name in ["RELAY_IDLE_TIMEOUT_SECS", "RELAY_MAX_CONNECTIONS", "RELAY_NEW_ID_BURST", "nonsense", "PORT", "RELAY_METRICS_ADDR"] {
             assert!(error.contains(name), "{name} missing from: {error}");
         }
+    }
+
+    #[test]
+    fn turn_needs_both_halves_of_the_key() {
+        assert!(with(&[]).unwrap().turn.is_none());
+        assert!(with(&[("RELAY_TURN_TTL_SECS", "60")]).unwrap().turn.is_none());
+        let turn = with(&[("RELAY_TURN_KEY_ID", "abc123"), ("RELAY_TURN_KEY_API_TOKEN", "s3cret")]).unwrap().turn.unwrap();
+        assert_eq!((turn.ttl_secs, turn.max_sessions), (43_200, 100));
+        assert!(!format!("{turn:?}").contains("s3cret"), "{turn:?}");
+        for (set, missing) in [("RELAY_TURN_KEY_ID", "RELAY_TURN_KEY_API_TOKEN"), ("RELAY_TURN_KEY_API_TOKEN", "RELAY_TURN_KEY_ID")] {
+            let error = with(&[(set, "s3cret")]).err().unwrap();
+            assert!(error.to_string().contains(missing), "{error}");
+            assert!(!format!("{error} {error:?}").contains("s3cret"), "{error}");
+        }
+    }
+
+    #[test]
+    fn bad_turn_values_are_refused_without_printing_them() {
+        for (id, token) in [("../s3cret", "t"), ("abc123", "s3cret with spaces"), ("abc123", "s3cret\nX: y")] {
+            let error = with(&[("RELAY_TURN_KEY_ID", id), ("RELAY_TURN_KEY_API_TOKEN", token)]).err().unwrap();
+            assert!(!format!("{error} {error:?}").contains("s3cret"), "{error}");
+        }
+        for ttl in ["0", "172801"] {
+            let error = with(&[("RELAY_TURN_TTL_SECS", ttl)]).err().unwrap().to_string();
+            assert!(error.contains("RELAY_TURN_TTL_SECS"), "{error}");
+        }
+        assert!(with(&[("RELAY_TURN_MAX_SESSIONS", "0")]).is_err());
     }
 
     #[test]
