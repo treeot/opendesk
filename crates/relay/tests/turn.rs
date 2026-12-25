@@ -106,14 +106,14 @@ async fn connect(relay: &relay::TestRelay) -> Client { tokio_tungstenite::connec
 
 async fn host(relay: &relay::TestRelay, id: &str) -> Client {
     let mut host = connect(relay).await;
-    host.send(control(Control::Register { peer_id: id.into(), token: "00".repeat(32), ver: 1 })).await.unwrap();
+    host.send(control(Control::Register { peer_id: id.into(), token: "00".repeat(32), ver: 1, pass: None })).await.unwrap();
     wait("registration", || relay.handle.is_online(id)).await;
     host
 }
 
 async fn viewer(relay: &relay::TestRelay, target: &str) -> Client {
     let mut viewer = connect(relay).await;
-    viewer.send(control(Control::Connect { target: target.into(), peer_id: VIEWER.into(), ver: 1 })).await.unwrap();
+    viewer.send(control(Control::Connect { target: target.into(), peer_id: VIEWER.into(), ver: 1, pass: None })).await.unwrap();
     viewer
 }
 
@@ -297,7 +297,7 @@ async fn without_a_key_paired_frames_are_unchanged() {
         let bytes = next(ws).await;
         assert!(!String::from_utf8_lossy(&bytes).contains("ice_servers"));
         let (_, body) = frame::unwrap(&bytes).unwrap();
-        assert_eq!(Control::from_bytes(body), Some(Control::Paired { session: "s1".into(), peer_role: role.into(), peer_id: id.into(), ice_servers: Vec::new() }));
+        assert_eq!(Control::from_bytes(body), Some(Control::Paired { session: "s1".into(), peer_role: role.into(), peer_id: id.into(), ice_servers: Vec::new(), viewer_verified: None }));
     }
     assert_eq!(metric(&relay, "relay_turn_minted_total") + metric(&relay, "relay_turn_failed_total"), 0);
 }

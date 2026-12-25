@@ -52,6 +52,7 @@ export class FakeViewer implements Viewer {
   stillHere() { return new Uint8Array([0x01, 0x5d]); }
   setMaxBitrate(bps: number) { return new Uint8Array([0x01, 0x5b, bps >>> 20]); }
   textReadability(enabled: boolean) { return new Uint8Array([0x01, 0x5c, enabled ? 1 : 0]); }
+  setAudio(on: boolean) { return new Uint8Array([0x01, 0x5e, on ? 1 : 0]); }
   requestKeyframe() { return new Uint8Array([0x01, 0xaa]); }
   selectMonitor(id: number) { return new Uint8Array([0x01, id]); }
   bye() { return new Uint8Array([0x01, 0xbb]); }
@@ -71,14 +72,18 @@ export class FakeCore implements Core {
     this.viewers.push(viewer);
     return viewer;
   }
-  connectFrame(target: string, viewerId: string) {
+  connectFrame(target: string, viewerId: string, pass?: string) {
     if (!/^\d{9}$/.test(target)) throw new Error("target ID must be 9 digits");
-    return new TextEncoder().encode(`connect ${target} ${viewerId}`);
+    return new TextEncoder().encode(`connect ${target} ${viewerId}${pass === undefined ? "" : ` ${pass}`}`);
   }
+  findFrame(target: string, pass: string) { return new TextEncoder().encode(`find ${target} ${pass}`); }
+  /** Answers are [0xf0] (not here), [0xf1] (here, not measured) or [0xf2, ms]. */
+  found(answer: Uint8Array) { return answer[0] === 0xf2 ? answer[1] : answer[0] === 0xf1 ? Infinity : undefined; }
   afterFailure(message: string, sessionStarted: boolean, attempt: number, outageMs: number): Step {
     this.failures.push({ message, sessionStarted, attempt, outageMs });
     return { ...this.decide(message, sessionStarted), free: () => {} };
   }
+  peerUnavailable(error: string) { return error.startsWith("That device is offline"); }
   rejectionCode(error: string) {
     const prefix = "session rejected by host: ";
     return error.startsWith(prefix) ? error.slice(prefix.length) : undefined;
@@ -89,6 +94,7 @@ export class FakeSocket implements Socket {
   static all: FakeSocket[] = [];
   binaryType: BinaryType = "blob";
   readyState = 0;
+  bufferedAmount = 0;
   sent: number[][] = [];
   closeCode: number | undefined;
   onopen: ((event: Event) => void) | null = null;

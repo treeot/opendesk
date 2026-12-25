@@ -245,10 +245,49 @@ function isModifierKey(key: string): boolean {
   return key === "Shift" || key === "Control" || key === "Alt" || key === "Meta";
 }
 
+/** Pixel-mode wheel distance the host scrolls as one line (one notch). */
+export const WHEEL_PIXELS_PER_LINE = 100;
+/** Lines sent for one page-mode wheel step. */
+export const WHEEL_LINES_PER_PAGE = 3;
+
+/**
+ * Turns WheelEvent deltas into the whole lines the host scrolls by. Keeps
+ * the fractional rest, so small trackpad steps add up instead of each being
+ * truncated to zero, and returns null while there is nothing to send.
+ */
+export class WheelAccumulator {
+  private x = 0;
+  private y = 0;
+
+  take(deltaX: number, deltaY: number, deltaMode: number): { dx: number; dy: number } | null {
+    // deltaMode: 0 pixels, 1 lines, 2 pages.
+    const scale = deltaMode === 1 ? 1 : deltaMode === 2 ? WHEEL_LINES_PER_PAGE : 1 / WHEEL_PIXELS_PER_LINE;
+    this.x = WheelAccumulator.add(this.x, deltaX * scale);
+    this.y = WheelAccumulator.add(this.y, deltaY * scale);
+    const dx = Math.trunc(this.x);
+    const dy = Math.trunc(this.y);
+    this.x -= dx;
+    this.y -= dy;
+    return dx === 0 && dy === 0 ? null : { dx, dy };
+  }
+
+  reset() {
+    this.x = 0;
+    this.y = 0;
+  }
+
+  // A turn the other way drops the rest left from the old direction.
+  private static add(rest: number, delta: number): number {
+    if (!Number.isFinite(delta)) return rest;
+    return rest * delta < 0 ? delta : rest + delta;
+  }
+}
+
 /**
  * Capture canvas input and send raw InputEvent bytes in FIFO order. Mouse
  * moves that queue up while the backend is busy collapse into the latest
- * position, but never past a click, scroll, or key event.
+ * position, and scrolls into one summed scroll, but never past a click or
+ * key event.
  */
 export function attachInput(
   canvas: HTMLCanvasElement,
@@ -290,6 +329,11 @@ export function attachInput(
       pendingMove.tsUs = timestampUs();
       return;
     }
+    if (pendingMove && queued?.kind === "scroll" && event.kind === "scroll") {
+      pendingMove.event = { kind: "scroll", dx: queued.dx + event.dx, dy: queued.dy + event.dy };
+      pendingMove.tsUs = timestampUs();
+      return;
+    }
     if (pendingMove && queued?.kind === "pointer" && event.kind === "pointer" && queued.id === event.id && queued.pointerKind === event.pointerKind && queued.phase === event.phase) {
       pendingMove.event = event;
       pendingMove.tsUs = timestampUs();
@@ -306,6 +350,9 @@ export function attachInput(
   // In relative mode the pointer is locked, so positions mean nothing.
   const relative = () => options.relative?.() ?? false;
   const deltas = new DeltaAccumulator();
+  const wheel = new WheelAccumulator();
+  // Last absolute position queued; a move to the same remote spot is skipped.
+  let lastPosition: { x: number; y: number } | null = null;
   const pointer = (event: MouseEvent) => relative() ? { x: 0, y: 0 } : mapPointer(event.clientX, event.clientY, canvas.getBoundingClientRect(), canvas.width, canvas.height, options.contained?.() ?? true);
 
   // Buttons and keys held right now, so focus loss can release them: without
@@ -368,11 +415,15 @@ export function attachInput(
     if (relative()) {
       const delta = deltas.take(event.movementX, event.movementY);
       if (delta) enqueueMove({ kind: "relativeMove", ...delta });
+      lastPosition = null;
       return;
     }
     deltas.reset();
     const position = pointer(event);
-    if (position) enqueueMove({ kind: "mouseMove", ...position });
+    if (!position) return;
+    if (lastPosition && lastPosition.x === position.x && lastPosition.y === position.y) return;
+    lastPosition = position;
+    enqueueMove({ kind: "mouseMove", ...position });
   };
 
   // Presses over the letterbox bars are ignored; releases always go through
@@ -395,7 +446,8 @@ export function attachInput(
     // Keep the wheel on the remote; don't let it scroll or zoom the viewer page.
     event.preventDefault();
     if (!pointer(event)) return;
-    enqueue({ kind: "scroll", dx: Math.trunc(event.deltaX), dy: Math.trunc(event.deltaY) });
+    const lines = wheel.take(event.deltaX, event.deltaY, event.deltaMode);
+    if (lines) enqueueMove({ kind: "scroll", ...lines });
   };
 
   // Suppress the webview's own context menu so a right-click's mousedown and
@@ -460,6 +512,8 @@ export function attachInput(
 
   // Release everything still held when the window loses focus.
   const onBlur = (): void => {
+    lastPosition = null;
+    wheel.reset();
     for (const mapped of buttonsDown) enqueue({ kind: "mouseButton", button: mapped, down: false });
     buttonsDown.clear();
     for (const release of keysDown.values()) enqueue(release);

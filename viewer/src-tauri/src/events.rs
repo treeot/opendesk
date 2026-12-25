@@ -53,6 +53,13 @@ pub(crate) struct IncomingRequest {
     /// The claimed peer ID is on the allow list. Informational only: the ID
     /// is not authenticated, so known devices still need approval.
     pub(crate) known: bool,
+    /// The company's name for this viewer. Set only when the company's relay
+    /// vouches for the ID.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) label: Option<String>,
+    /// The company decides who may connect, so "always allow" does nothing.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) managed: bool,
 }
 #[derive(Serialize, Clone)]
 pub(crate) struct SessionStarted {
@@ -140,6 +147,42 @@ pub(crate) struct CursorShapeEvent {
     pub(crate) hot_y: u16,
     pub(crate) rgba: String,
 }
+/// The host's cursor as a ready `data:` URL the UI can use as is.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CursorUrlEvent {
+    pub(crate) url: String,
+    pub(crate) hot_x: u16,
+    pub(crate) hot_y: u16,
+}
+
+/// Cursor shapes the host sent this session, by id, so a `CursorRef` costs
+/// the host a few bytes and the UI no decoding. Keeps the same first
+/// `MAX_CACHED` shapes the host remembers. One per connection attempt.
+#[derive(Default)]
+pub(crate) struct CursorCache(HashMap<u32, CursorUrlEvent>);
+
+impl CursorCache {
+    /// The event for a new shape. `None` if `png` is not plain base64, which
+    /// also keeps it from breaking out of the CSS `url()`.
+    pub(crate) fn image(&mut self, id: u32, size: (u16, u16), hot_x: u16, hot_y: u16, png: &str) -> Option<CursorUrlEvent> {
+        if png.is_empty() || !png.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=')) {
+            return None;
+        }
+        // Browsers ignore a cursor whose hotspot lies outside the image.
+        let (hot_x, hot_y) = (hot_x.min(size.0.saturating_sub(1)), hot_y.min(size.1.saturating_sub(1)));
+        let event = CursorUrlEvent { url: format!("data:image/png;base64,{png}"), hot_x, hot_y };
+        if self.0.len() < host_core::cursor::MAX_CACHED {
+            self.0.insert(id, event.clone());
+        }
+        Some(event)
+    }
+
+    /// The event for a shape sent before, if it is known.
+    pub(crate) fn get(&self, id: u32) -> Option<CursorUrlEvent> {
+        self.0.get(&id).cloned()
+    }
+}
+
 /// A remote directory listing for the file manager, or an error.
 #[derive(Serialize, Clone)]
 pub(crate) struct RemoteListingEvent {
@@ -226,6 +269,11 @@ pub(crate) struct ViewerPermissionsEvent {
     pub(crate) clipboard: bool,
     pub(crate) audio: bool,
     pub(crate) forwarding: bool,
+    /// What the company keeps off, and the company's name.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) locked: Vec<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) managed_by: Option<String>,
 }
 
 /// One line in the host's session activity log.
@@ -282,6 +330,23 @@ pub(crate) fn emit<T: Serialize + Clone>(app: &AppHandle, event: &str, payload: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cursor_cache_serves_refs_and_rejects_odd_data() {
+        let mut cache = CursorCache::default();
+        let event = cache.image(7, (4, 4), 1, 2, "iVBORw0KGgo=").unwrap();
+        assert_eq!(event.url, "data:image/png;base64,iVBORw0KGgo=");
+        assert_eq!(cache.get(7), Some(event));
+        assert_eq!(cache.get(9), None);
+        assert_eq!(cache.image(8, (4, 4), 9, 9, "AA==").map(|event| (event.hot_x, event.hot_y)), Some((3, 3)));
+        assert_eq!(cache.image(9, (4, 4), 0, 0, "abc) , url(x"), None);
+        assert_eq!(cache.image(9, (4, 4), 0, 0, ""), None);
+        for id in 100..400 {
+            cache.image(id, (4, 4), 0, 0, "AA==");
+        }
+        assert!(cache.get(100).is_some());
+        assert!(cache.get(399).is_none(), "only the first shapes are kept, like the host");
+    }
 
     #[test]
     fn remembers_the_last_host_status() {

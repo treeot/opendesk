@@ -2262,6 +2262,7 @@ version = "0.1.0"
 dependencies = [
  "arboard",
  "async-trait",
+ "base64 0.22.1",
  "cpal",
  "enigo",
  "futures-util",
@@ -4228,6 +4229,7 @@ dependencies = [
 name = "protocol"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "chacha20poly1305",
  "ed25519-dalek",
  "hkdf 0.13.0",
@@ -6491,6 +6493,8 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "flate2",
+ "futures-util",
+ "gethostname",
  "host-core",
  "keyring",
  "log",

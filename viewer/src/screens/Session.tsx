@@ -19,6 +19,7 @@ import StatsPanel from "../components/StatsPanel";
 import IdleWarning from "../components/IdleWarning";
 import { createPointerLock, RELEASE_HINT, type PointerLockControl } from "../lib/pointerLock";
 import { attachGamepads, gamepadUnavailableText } from "../lib/gamepad";
+import { nextStart } from "../lib/audioSchedule";
 
 /** Why the host didn't add or remove a virtual display. */
 export function virtualDisplayRefusal(code: string): string {
@@ -391,7 +392,8 @@ export default function Session({ remoteId, role, status = "in_session", onDisco
   useEffect(() => {
     if (role !== "viewer") return;
     let stop: (() => void) | undefined;
-    const listener = api.onLinkStats(setLink);
+    // Sent every second; only a change should re-render the session.
+    const listener = api.onLinkStats((next) => setLink((current) => current && current.path === next.path && current.rtt_ms === next.rtt_ms && current.loss_pct === next.loss_pct ? current : next));
     void listener.then((unlisten) => { stop = unlisten; });
     return () => { if (stop) stop(); else void listener.then((unlisten) => unlisten()); };
   }, [role]);
@@ -420,6 +422,15 @@ export default function Session({ remoteId, role, status = "in_session", onDisco
     if (role !== "viewer" || status !== "in_session") return;
     void api.setTextReadability(textReadability).catch((error: unknown) => notify(friendlyError(error)));
   }, [role, status, textReadability, notify]);
+
+  // A muted viewer tells the host to stop sending audio. The host starts
+  // sending again on each new session (reconnects too), so repeat the mute.
+  const audioMutedRef = useRef(audioMuted);
+  audioMutedRef.current = audioMuted;
+  useEffect(() => {
+    if (role !== "viewer" || status !== "in_session" || !audioMutedRef.current) return;
+    void api.setAudioMuted(true).catch(() => {});
+  }, [role, status]);
 
   // Tell the host whether we can decode HEVC so it may offer the sharper codec;
   // it stays on H.264 otherwise. Re-sent on each live session (reconnects too).
@@ -666,7 +677,7 @@ export default function Session({ remoteId, role, status = "in_session", onDisco
   useEffect(() => {
     if (role !== "viewer") return;
     const listener = api.onAudioFrame((frame) => {
-      const audio = audioRef.current ?? { context: new AudioContext(), nextTime: 0 };
+      const audio = audioRef.current ?? { context: new AudioContext({ latencyHint: "interactive" }), nextTime: 0 };
       audioRef.current = audio;
       const context = audio.context;
       if (context.state === "suspended") void context.resume();
@@ -681,7 +692,7 @@ export default function Session({ remoteId, role, status = "in_session", onDisco
       const source = context.createBufferSource();
       source.buffer = buffer;
       source.connect(context.destination);
-      const start = Math.max(context.currentTime + 0.02, audio.nextTime);
+      const start = nextStart(audio.nextTime, context.currentTime);
       source.start(start);
       audio.nextTime = start + buffer.duration;
     });
@@ -740,10 +751,19 @@ export default function Session({ remoteId, role, status = "in_session", onDisco
     };
     const listeners = Promise.all([
       api.onCursorShape(applyShape),
+      // Already a PNG data URL, cached in Rust per session: nothing to decode.
+      api.onCursorUrl((shape) => { canvas.style.cursor = `url(${shape.url}) ${shape.hot_x} ${shape.hot_y}, auto`; }),
       api.onCursorHidden(() => { canvas.style.cursor = "none"; }),
     ]);
     return () => { void listeners.then((stops) => stops.forEach((stop) => stop())); canvas.style.cursor = ""; };
   }, [role]);
+
+  // Ask for the host's cursor on each live session (reconnects too); hosts
+  // send no cursor shapes to viewers that don't ask.
+  useEffect(() => {
+    if (role !== "viewer" || status !== "in_session") return;
+    void api.setCursorSupport().catch(() => {});
+  }, [role, status]);
 
   return (
     <main className={`session-screen session-screen--${role}`}>

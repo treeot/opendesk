@@ -1,7 +1,7 @@
 use protocol::{
     clipboard::{
         valid_file_name, ClipboardContent, ClipboardFile, ClipboardMsg, MAX_CLIPBOARD,
-        MAX_CLIPBOARD_FILES, MAX_CLIPBOARD_IMAGE,
+        MAX_CLIPBOARD_FILES, MAX_CLIPBOARD_IMAGE, MAX_CLIPBOARD_MSG,
     },
     datamsg::DataMsg,
 };
@@ -87,15 +87,52 @@ pub fn describe_files(paths: &[PathBuf]) -> Option<(Vec<ClipboardFile>, Vec<Path
     (!files.is_empty()).then_some((files, kept))
 }
 
+/// Most text or PNG bytes we send, so the whole message fits a Data frame.
+const MAX_SEND_TEXT: usize = MAX_CLIPBOARD_MSG - 12;
+const MAX_SEND_PNG: usize = MAX_CLIPBOARD_MSG - 24;
+
 pub struct ArboardBackend {
     clipboard: std::cell::RefCell<arboard::Clipboard>,
+    /// Hash of the last raw image read and what it became, so an unchanged
+    /// image is not PNG-encoded again on every poll.
+    last_image: std::cell::RefCell<Option<(u64, Option<ClipboardContent>)>>,
 }
 impl ArboardBackend {
     pub fn new() -> Option<Self> {
         arboard::Clipboard::new().ok().map(|clipboard| Self {
             clipboard: std::cell::RefCell::new(clipboard),
+            last_image: std::cell::RefCell::new(None),
         })
     }
+}
+
+fn raw_image_hash(width: u32, height: u32, rgba: &[u8]) -> u64 {
+    use std::hash::Hasher;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    hasher.write_u32(width);
+    hasher.write_u32(height);
+    hasher.write(rgba);
+    hasher.finish()
+}
+
+/// A PNG clipboard image from raw RGBA, scaled down until it fits a Data
+/// frame. `None` if it can't be encoded or still doesn't fit.
+pub(crate) fn fitted_image(width: u32, height: u32, rgba: Vec<u8>) -> Option<ClipboardContent> {
+    let mut image = image::RgbaImage::from_raw(width, height, rgba)?;
+    for _ in 0..4 {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image.write_to(&mut png, image::ImageFormat::Png).ok()?;
+        let png = png.into_inner();
+        if png.len() <= MAX_SEND_PNG {
+            return Some(ClipboardContent::Image { width: image.width(), height: image.height(), png });
+        }
+        // PNG size roughly follows the pixel count.
+        let scale = ((MAX_SEND_PNG as f64 / png.len() as f64).sqrt() * 0.9).min(0.9);
+        let w = ((f64::from(image.width()) * scale) as u32).max(1);
+        let h = ((f64::from(image.height()) * scale) as u32).max(1);
+        image = image::imageops::resize(&image, w, h, image::imageops::FilterType::Triangle);
+    }
+    None
 }
 impl ClipboardBackend for ArboardBackend {
     fn read_files(&self) -> Option<Vec<PathBuf>> {
@@ -112,6 +149,11 @@ impl ClipboardBackend for ArboardBackend {
     }
     fn read(&self) -> Option<ClipboardContent> {
         let mut clipboard = self.clipboard.borrow_mut();
+        // Text wins when both are there: it is what most apps paste and far
+        // smaller than an image.
+        if let Some(text) = clipboard.get_text().ok().filter(|text| !text.is_empty() && text.len() <= MAX_SEND_TEXT) {
+            return Some(ClipboardContent::Text(text));
+        }
         if let Ok(image) = clipboard.get_image() {
             if image.width == 0
                 || image.height == 0
@@ -123,21 +165,17 @@ impl ClipboardBackend for ArboardBackend {
             }
             let width = u32::try_from(image.width).ok()?;
             let height = u32::try_from(image.height).ok()?;
-            let rgba = image::RgbaImage::from_raw(width, height, image.bytes.into_owned())?;
-            let mut png = std::io::Cursor::new(Vec::new());
-            image::DynamicImage::ImageRgba8(rgba)
-                .write_to(&mut png, image::ImageFormat::Png)
-                .ok()?;
-            let png = png.into_inner();
-            if png.len() <= MAX_CLIPBOARD_IMAGE {
-                return Some(ClipboardContent::Image { width, height, png });
+            let key = raw_image_hash(width, height, &image.bytes);
+            if let Some((cached, content)) = &*self.last_image.borrow() {
+                if *cached == key {
+                    return content.clone();
+                }
             }
+            let content = fitted_image(width, height, image.bytes.into_owned());
+            *self.last_image.borrow_mut() = Some((key, content.clone()));
+            return content;
         }
-        clipboard
-            .get_text()
-            .ok()
-            .filter(|text| text.len() <= MAX_CLIPBOARD)
-            .map(ClipboardContent::Text)
+        None
     }
     fn write(&self, content: &ClipboardContent) {
         let mut clipboard = self.clipboard.borrow_mut();
@@ -166,6 +204,10 @@ impl ClipboardBackend for ArboardBackend {
     }
 }
 
+/// Runs `work`, which touches the clipboard's files, with the rights file work
+/// has. False if there are none and it did not run.
+pub type FileAccess = fn(work: &mut dyn FnMut()) -> bool;
+
 pub struct ClipboardSync<B: ClipboardBackend> {
     backend: B,
     last_seen: Option<ClipboardContent>,
@@ -173,6 +215,7 @@ pub struct ClipboardSync<B: ClipboardBackend> {
     next_seq: u64,
     /// Set when copied files may be announced to the peer (the host side).
     files: Option<SharedFiles>,
+    file_access: FileAccess,
 }
 impl<B: ClipboardBackend> ClipboardSync<B> {
     pub fn new(backend: B) -> Self {
@@ -182,7 +225,22 @@ impl<B: ClipboardBackend> ClipboardSync<B> {
             last_hash: None,
             next_seq: 0,
             files: None,
+            file_access: |work| {
+                work();
+                true
+            },
         }
+    }
+    /// Use other rights than this process's own for copied files. While there
+    /// are none, files are neither announced nor accepted.
+    pub fn with_file_access(mut self, access: FileAccess) -> Self {
+        self.file_access = access;
+        self
+    }
+    fn describe(&self, paths: &[PathBuf]) -> Option<(Vec<ClipboardFile>, Vec<PathBuf>)> {
+        let mut described = None;
+        (self.file_access)(&mut || described = describe_files(paths));
+        described
     }
     /// Announce copied files to the peer and record their paths in `shared`.
     /// Without it copied files are never announced, and their file names are
@@ -194,8 +252,10 @@ impl<B: ClipboardBackend> ClipboardSync<B> {
     /// Put files received from the peer on the local clipboard without
     /// announcing them back.
     pub fn apply_files(&mut self, paths: &[PathBuf]) {
-        self.backend.write_files(paths);
-        if let Some((files, _)) = describe_files(paths) {
+        if !(self.file_access)(&mut || self.backend.write_files(paths)) {
+            return;
+        }
+        if let Some((files, _)) = self.describe(paths) {
             let content = ClipboardContent::Files(files);
             self.last_hash = Some(hash(&content));
             self.last_seen = Some(content);
@@ -213,14 +273,28 @@ impl<B: ClipboardBackend> ClipboardSync<B> {
     pub fn apply(&mut self, content: &ClipboardContent) {
         self.backend.write(content);
         self.last_hash = Some(hash(content));
+        // The OS may hand back something else (macOS re-encodes images,
+        // Windows changes line endings). Record that so it isn't sent back.
+        if let Some(back) = self.backend.read() {
+            self.last_seen = Some(back);
+        }
     }
     pub fn poll(&mut self) -> Option<ClipboardMsg> {
         let local_files = self
             .backend
             .read_files()
-            .and_then(|paths| describe_files(&paths));
+            .map(|paths| self.describe(&paths));
         let (content, paths) = match local_files {
-            Some((files, paths)) => (ClipboardContent::Files(files), Some(paths)),
+            Some(Some((files, paths))) => (ClipboardContent::Files(files), Some(paths)),
+            // Files that can't be shared, whose names aren't sent as text
+            // either. What was shared before is no longer on the clipboard.
+            Some(None) => {
+                if let Some(shared) = &self.files {
+                    shared.clear();
+                }
+                self.last_seen = Some(ClipboardContent::Files(Vec::new()));
+                return None;
+            }
             None => (self.backend.read()?, None),
         };
         if self.last_seen.is_none() {
@@ -242,17 +316,17 @@ impl<B: ClipboardBackend> ClipboardSync<B> {
             (Some(_), None) => return None,
             (None, _) => None,
         };
-        if matches!(&content, ClipboardContent::Text(t) if t.len() > MAX_CLIPBOARD)
-            || matches!(&content, ClipboardContent::Image { png, .. } if png.len() > MAX_CLIPBOARD_IMAGE)
-        {
+        // Receivers drop Data frames over 256 KiB without a word, so never
+        // send what wouldn't fit.
+        let message = ClipboardMsg { seq: self.next_seq, content };
+        if !message.fits_data_frame() {
             return None;
         }
-        let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1);
         if let (Some(paths), Some(shared)) = (paths, &self.files) {
-            shared.set(Some((seq, paths)));
+            shared.set(Some((message.seq, paths)));
         }
-        Some(ClipboardMsg { seq, content })
+        Some(message)
     }
     pub fn poll_data(&mut self) -> Option<DataMsg> {
         self.poll().map(DataMsg::Clipboard)
@@ -435,6 +509,86 @@ mod tests {
         assert_eq!(s.poll(), None);
         assert_eq!(shared.path(0, 0), None);
         std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn files_are_left_alone_without_the_rights_to_them() {
+        let (root, file, _) = temp_files();
+        let mut b = FakeBackend::new();
+        b.set_text("before");
+        let shared = SharedFiles::default();
+        let mut s = ClipboardSync::new(b).with_file_sharing(shared.clone()).with_file_access(|_| false);
+        assert_eq!(s.poll(), None);
+        s.apply_files(std::slice::from_ref(&file));
+        assert_eq!(s.backend().files(), None);
+        s.backend_mut().set_files(vec![file.clone()]);
+        assert_eq!(s.poll(), None);
+        // Announced once somebody is signed in.
+        s.file_access = |work| {
+            work();
+            true
+        };
+        let msg = s.poll().unwrap();
+        assert_eq!(shared.path(msg.seq, 0), Some(file));
+        // The list is gone as soon as other files replace it.
+        s.backend_mut().set_files(vec![root.join("gone.bin")]);
+        assert_eq!(s.poll(), None);
+        assert_eq!(shared.path(msg.seq, 0), None);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn text_too_big_for_a_data_frame_is_not_sent() {
+        let mut b = FakeBackend::new();
+        b.set_text("before");
+        let mut s = ClipboardSync::new(b);
+        assert_eq!(s.poll(), None);
+        s.backend_mut().set_text("x".repeat(MAX_CLIPBOARD_MSG));
+        assert_eq!(s.poll(), None);
+        s.backend_mut().set_text("x".repeat(MAX_SEND_TEXT));
+        assert!(s.poll().is_some());
+    }
+    /// Hands back a different PNG than it was given, like macOS does.
+    struct Reencoding(FakeBackend);
+    impl ClipboardBackend for Reencoding {
+        fn read(&self) -> Option<ClipboardContent> {
+            self.0.read()
+        }
+        fn write(&self, content: &ClipboardContent) {
+            let mut content = content.clone();
+            if let ClipboardContent::Image { png, .. } = &mut content {
+                png.push(0);
+            }
+            self.0.write(&content);
+        }
+    }
+    #[test]
+    fn reencoded_image_is_not_echoed() {
+        let mut b = FakeBackend::new();
+        b.set_text("before");
+        let mut s = ClipboardSync::new(Reencoding(b));
+        assert_eq!(s.poll(), None);
+        s.apply(&ClipboardContent::Image { width: 1, height: 1, png: vec![1, 2] });
+        assert_eq!(s.poll(), None);
+    }
+    #[test]
+    fn big_images_are_scaled_to_fit() {
+        // Noise barely compresses, so the full-size PNG is far over the cap.
+        let (width, height) = (700u32, 700u32);
+        let mut seed = 1u32;
+        let rgba: Vec<u8> = (0..width * height * 4)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                (seed >> 16) as u8
+            })
+            .collect();
+        let Some(ClipboardContent::Image { width: w, height: h, png }) = fitted_image(width, height, rgba) else {
+            panic!("no image");
+        };
+        assert!(png.len() <= MAX_SEND_PNG);
+        assert!(w < width && h < height);
+        let decoded = image::load_from_memory_with_format(&png, image::ImageFormat::Png).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (w, h));
+        let small = fitted_image(2, 2, vec![255; 16]);
+        assert!(matches!(small, Some(ClipboardContent::Image { width: 2, height: 2, .. })));
     }
     #[test]
     fn oversized_file_lists_are_not_described() {

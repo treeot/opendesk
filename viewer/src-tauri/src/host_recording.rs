@@ -12,7 +12,7 @@ pub(crate) const HOST_RECORDING_PREFIX: &str = "opendesk-host-";
 
 /// `recordings` under the app data folder, created on first use.
 pub(crate) fn host_recordings_dir(app: &AppHandle) -> Result<PathBuf, String> {
-    let directory = app.path().app_data_dir().map_err(|error| error.to_string())?.join("recordings");
+    let directory = data_dir(app).join("recordings");
     fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
     let metadata = fs::symlink_metadata(&directory).map_err(|error| error.to_string())?;
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
@@ -34,15 +34,20 @@ pub(crate) fn base_name(peer_id: &str, unix_seconds: u64) -> String {
 }
 
 /// A recording for the session with `peer_id`, when "Record incoming
-/// sessions" is on. Recording problems never block the session; they are
+/// sessions" is on or the company asks for it. Recording problems never block the session; they are
 /// audited and shown to the host user.
-pub(crate) fn session_tap(app: &AppHandle, peer_id: &str) -> Option<RecordingTap> {
-    if !app.state::<AppState>().lock().config.config.record_incoming_sessions {
-        return None;
+pub(crate) fn session_tap(app: &AppHandle, peer_id: &str, verified: Option<bool>) -> Option<RecordingTap> {
+    {
+        let state = app.state::<AppState>();
+        let state = state.lock();
+        if !state.company.record_sessions().unwrap_or(state.config.config.record_incoming_sessions) {
+            return None;
+        }
     }
     let audit = |event: AuditEvent| {
         let mut event = event;
         event.peer_id = Some(peer_id.to_owned());
+        event.verified = verified;
         write_audit(app, &event);
     };
     let dir = match host_recordings_dir(app) {
@@ -57,7 +62,7 @@ pub(crate) fn session_tap(app: &AppHandle, peer_id: &str) -> Option<RecordingTap
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_secs());
     let events_app = app.clone();
     let events_peer = peer_id.to_owned();
-    let events: RecordingEvents = Arc::new(move |event| on_event(&events_app, &events_peer, event));
+    let events: RecordingEvents = Arc::new(move |event| on_event(&events_app, &events_peer, verified, event));
     match RecordingTap::start(dir, base_name(peer_id, now), events) {
         Ok(tap) => Some(tap),
         Err(error) => {
@@ -74,7 +79,7 @@ fn file_name(path: &Path) -> String {
 
 /// Audits each file the recorder opens or closes; a closed file may push the
 /// folder over the cap, so the oldest are pruned then.
-fn on_event(app: &AppHandle, peer_id: &str, event: RecordingEvent) {
+fn on_event(app: &AppHandle, peer_id: &str, verified: Option<bool>, event: RecordingEvent) {
     let audited = match &event {
         RecordingEvent::Started { path } => {
             emit_activity(app, "session", format!("Recording this session to {}", file_name(path)));
@@ -95,6 +100,7 @@ fn on_event(app: &AppHandle, peer_id: &str, event: RecordingEvent) {
     };
     let mut audited = audited;
     audited.peer_id = Some(peer_id.to_owned());
+    audited.verified = verified;
     write_audit(app, &audited);
     if matches!(event, RecordingEvent::Stopped { .. }) {
         let cap = app.state::<AppState>().lock().config.config.recordings_max_bytes;
@@ -107,7 +113,11 @@ fn on_event(app: &AppHandle, peer_id: &str, event: RecordingEvent) {
 /// Applies from the next session on.
 #[tauri::command]
 pub(crate) fn set_record_incoming_sessions(state: tauri::State<'_, AppState>, enabled: bool) -> Result<(), String> {
-    state.lock().config.set_record_incoming_sessions(enabled).map_err(|error| error.to_string())
+    let mut state = state.lock();
+    if state.company.record_sessions().is_some() {
+        return Err(state.company.refuse_change());
+    }
+    state.config.set_record_incoming_sessions(enabled).map_err(|error| error.to_string())
 }
 
 #[cfg(test)]

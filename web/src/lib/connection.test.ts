@@ -1,10 +1,10 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { Connection, type ConnectionStatus } from "./connection";
+import { Connection, DATA_BUFFER_LIMIT, RELAY_ANSWER_MS, type ConnectionStatus, type RelayOption } from "./connection";
 import { FakeCore, FakeSocket } from "./fakes";
 import type { MonitorInfo } from "./types";
 
-const target = { relay: "wss://relay.example/ws", target: "123456789", viewerId: "987654321", password: "pw", authCode: "" };
+const target = { relays: [{ url: "wss://relay.example/ws" }] as RelayOption[], target: "123456789", viewerId: "987654321", password: "pw", authCode: "" };
 
 function setup(core = new FakeCore(), overrides: Partial<typeof target> = {}) {
   const statuses: ConnectionStatus[] = [];
@@ -189,6 +189,171 @@ describe("Connection", () => {
     expect(connection.sendChat("hi")).toBe(true);
     expect(socket.sent.at(-1)).toEqual([0x15, ...new TextEncoder().encode("hi")]);
     expect(connection.sendChat("")).toBe(false);
+  });
+
+  it("holds file data while the socket is backed up, letting input go first", () => {
+    const { connection } = setup();
+    connection.start();
+    const socket = FakeSocket.all[0];
+    socket.open();
+    socket.bufferedAmount = DATA_BUFFER_LIMIT + 1;
+    connection.sendFile(7, "a.txt", new Uint8Array([1]));
+    connection.sendFile(8, "b.txt", new Uint8Array([1]));
+    connection.sendInput(new Uint8Array([5]));
+    expect(socket.sent.at(-1)).toEqual([0x12, 5]);
+    expect(socket.sent.filter((bytes) => bytes[0] === 0x13)).toHaveLength(0);
+    vi.advanceTimersByTime(50);
+    expect(socket.sent.filter((bytes) => bytes[0] === 0x13)).toHaveLength(0);
+    socket.bufferedAmount = 0;
+    vi.advanceTimersByTime(50);
+    expect(socket.sent.slice(-2)).toEqual([[0x13, 0x01, 7], [0x13, 0x01, 8]]);
+  });
+
+  describe("with a company's relays", () => {
+    const relays = ["a", "b", "c"].map((name) => ({ url: `wss://${name}.example/ws`, pass: `odp1.${name}.sig` }));
+    const offline = "That device is offline or already in a session.";
+    const urls = () => FakeSocket.all.map((socket) => socket.url.slice(6, 7)).join("");
+    const last = () => FakeSocket.all.at(-1)!;
+    /** Message 1 is "offline", 2 is video, 3 is a refused pass. */
+    const company = () => {
+      const all = setup(new FakeCore(), { relays });
+      all.core.setup = (viewer) => {
+        viewer.onReceive = ([first]) => first === 2 ? [{ kind: "video", bytes: [1] }] : [{ kind: "ended", text: first === 1 ? offline : "pass refused" }];
+      };
+      return all;
+    };
+    const answer = (byte: number) => { last().open(); last().message([byte]); };
+    const nowhere = [[0xf0], [0xf0], [0xf0]];
+    /** Answers the question to each relay, then forgets those sockets. */
+    const found = (answers = nowhere) => {
+      const asked = FakeSocket.all.splice(FakeSocket.all.length - relays.length);
+      answers.forEach((bytes, index) => { asked[index].open(); asked[index].message(bytes); });
+      return asked;
+    };
+
+    it("sends each its own pass and stops at the one with the device", () => {
+      const { connection, statuses, ended } = company();
+      connection.start();
+      found();
+      answer(1);
+      last().drop();
+      answer(2);
+      expect(urls()).toBe("abc");
+      expect(FakeSocket.all.filter((socket) => socket.sent.length > 0).map((socket) => new TextDecoder().decode(new Uint8Array(socket.sent[0]))))
+        .toEqual(["connect 123456789 987654321 odp1.a.sig", "connect 123456789 987654321 odp1.c.sig"]);
+      expect(statuses.at(-1)).toBe("streaming");
+      expect(ended).toEqual([]);
+      expect(FakeSocket.all.map((socket) => socket.readyState)).toEqual([3, 3, 1]);
+    });
+
+    it("reports the device as offline once, even if the last relay is down", () => {
+      const { core, connection, ended } = company();
+      connection.start();
+      found();
+      answer(1);
+      last().drop();
+      last().drop();
+      expect(urls()).toBe("abc");
+      expect(core.failures.map((failure) => failure.message)).toEqual([offline]);
+      expect(ended).toEqual([offline]);
+    });
+
+    it("moves on from a relay that never answers, or hangs up instead", () => {
+      const { core, connection, ended } = company();
+      connection.start();
+      found();
+      vi.advanceTimersByTime(RELAY_ANSWER_MS);
+      expect(urls()).toBe("ab");
+      last().open();
+      vi.advanceTimersByTime(RELAY_ANSWER_MS);
+      expect(urls()).toBe("abc");
+      last().open();
+      last().drop();
+      expect(core.failures.map((failure) => failure.message)).toEqual(["could not reach the relay at wss://c.example/ws"]);
+      expect(ended).toHaveLength(1);
+      vi.advanceTimersByTime(RELAY_ANSWER_MS * 5);
+      expect(FakeSocket.all).toHaveLength(3);
+    });
+
+    it("does not try other relays after any other refusal", () => {
+      const { connection, ended } = company();
+      connection.start();
+      found();
+      answer(3);
+      expect(urls()).toBe("a");
+      expect(ended).toEqual(["pass refused"]);
+    });
+
+    it("looks for the best relay again when it reconnects", () => {
+      const { core, connection } = company();
+      core.decide = () => ({ retry: true, delayMs: 500, message: "" });
+      connection.start();
+      found([[0xf0], [0xf2, 10], [0xf0]]);
+      answer(2);
+      // Long sessions are not cut off by the answer limit.
+      vi.advanceTimersByTime(RELAY_ANSWER_MS * 2);
+      last().drop();
+      vi.advanceTimersByTime(500);
+      found([[0xf0], [0xf0], [0xf2, 10]]);
+      expect(urls()).toBe("bc");
+      answer(1);
+      answer(1);
+      answer(1);
+      // A whole round failed: wait before the next.
+      expect(urls()).toBe("bcab");
+      expect(core.failures).toHaveLength(2);
+      vi.advanceTimersByTime(500);
+      found();
+      expect(urls()).toBe("bcaba");
+    });
+
+    it("uses the relay with the shortest way to the device, then the next", () => {
+      const { connection, advance } = company();
+      connection.start();
+      const asked = FakeSocket.all.splice(0);
+      expect(asked.map((socket) => socket.url)).toEqual(relays.map((relay) => relay.url));
+      // "a" is closest to this browser and "c" to the device, but "b" is best overall.
+      for (const socket of asked) socket.open();
+      expect(new TextDecoder().decode(new Uint8Array(asked[1].sent[0]))).toBe("find 123456789 odp1.b.sig");
+      advance(5);
+      asked[0].message([0xf2, 250]);
+      advance(75);
+      asked[1].message([0xf2, 80]);
+      expect(FakeSocket.all).toHaveLength(0);
+      advance(170);
+      asked[2].message([0xf2, 5]);
+      expect(asked.map((socket) => socket.readyState)).toEqual([3, 3, 3]);
+      answer(1);
+      answer(1);
+      answer(2);
+      expect(urls()).toBe("bac");
+    });
+
+    it("waits only briefly for the other relays, and prefers measured ones", () => {
+      const { connection } = company();
+      connection.start();
+      const asked = FakeSocket.all.splice(0);
+      asked[0].open();
+      asked[0].message([0xf1]);
+      asked[2].open();
+      asked[2].message([0xf2, 20]);
+      vi.advanceTimersByTime(299);
+      expect(FakeSocket.all).toHaveLength(0);
+      vi.advanceTimersByTime(1);
+      expect(urls()).toBe("c");
+      answer(1);
+      expect(urls()).toBe("ca");
+    });
+
+    it("stops asking when the user leaves", () => {
+      const { connection } = company();
+      connection.start();
+      const asked = FakeSocket.all.splice(0);
+      connection.disconnect();
+      expect(asked.every((socket) => socket.readyState === 3)).toBe(true);
+      vi.advanceTimersByTime(RELAY_ANSWER_MS);
+      expect(FakeSocket.all).toHaveLength(0);
+    });
   });
 
   it("rejects a bad ID before opening a socket", () => {

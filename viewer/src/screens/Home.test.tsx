@@ -7,13 +7,143 @@ import { NotifyContext } from "../lib/notify";
 
 vi.mock("../lib/api", async () => {
   const actual = await vi.importActual<typeof import("../lib/api")>("../lib/api");
-  return { ...actual, getIdentity: vi.fn(), getConfig: vi.fn(), getUnattendedStatus: vi.fn(), listContacts: vi.fn(), listAllowed: vi.fn(), startHosting: vi.fn(), getWindowsServiceStatus: vi.fn(), installWindowsService: vi.fn(), uninstallWindowsService: vi.fn(), closeKeepsRunning: vi.fn(), quitApp: vi.fn(), connect: vi.fn(), setUnattendedAccess: vi.fn(), setUnattended2fa: vi.fn(), confirmUnattended2fa: vi.fn(), rotatePassword: vi.fn(), addContact: vi.fn(), setContactPassword: vi.fn(), setContactMac: vi.fn(), wakeContact: vi.fn(), permissionStatus: vi.fn(), appVersion: vi.fn(), getStartAtSignIn: vi.fn(), setStartAtSignIn: vi.fn(), onIdentityChanged: vi.fn(), onContactMac: vi.fn(), resetIdentity: vi.fn(), getIdentityConflicts: vi.fn(), onIdentityConflicts: vi.fn(), setAllowVirtualDisplays: vi.fn(), getDisplayDriver: vi.fn(), installDisplayDriver: vi.fn(), uninstallDisplayDriver: vi.fn(), listRecordings: vi.fn(), deleteRecording: vi.fn(), updateContact: vi.fn(), exportContacts: vi.fn(), importContacts: vi.fn(), pickAddressBookExportPath: vi.fn(), pickAddressBookImportPath: vi.fn(), getAccessRules: vi.fn(), getIdleTimeout: vi.fn() };
+  return { ...actual, getIdentity: vi.fn(), getConfig: vi.fn(), getUnattendedStatus: vi.fn(), listContacts: vi.fn(), listAllowed: vi.fn(), startHosting: vi.fn(), getWindowsServiceStatus: vi.fn(), onWindowsServiceStatus: vi.fn(), installWindowsService: vi.fn(), uninstallWindowsService: vi.fn(), closeKeepsRunning: vi.fn(), quitApp: vi.fn(), connect: vi.fn(), setUnattendedAccess: vi.fn(), setUnattended2fa: vi.fn(), confirmUnattended2fa: vi.fn(), rotatePassword: vi.fn(), addContact: vi.fn(), setContactPassword: vi.fn(), setContactMac: vi.fn(), wakeContact: vi.fn(), permissionStatus: vi.fn(), appVersion: vi.fn(), getStartAtSignIn: vi.fn(), setStartAtSignIn: vi.fn(), onIdentityChanged: vi.fn(), onContactMac: vi.fn(), resetIdentity: vi.fn(), getIdentityConflicts: vi.fn(), onIdentityConflicts: vi.fn(), setAllowVirtualDisplays: vi.fn(), getDisplayDriver: vi.fn(), installDisplayDriver: vi.fn(), uninstallDisplayDriver: vi.fn(), listRecordings: vi.fn(), deleteRecording: vi.fn(), updateContact: vi.fn(), exportContacts: vi.fn(), importContacts: vi.fn(), pickAddressBookExportPath: vi.fn(), pickAddressBookImportPath: vi.fn(), getAccessRules: vi.fn(), getIdleTimeout: vi.fn(), getCompanyStatus: vi.fn(), onCompanyStatus: vi.fn() };
 });
 vi.mock("@tauri-apps/plugin-opener", () => ({ openPath: vi.fn(() => Promise.resolve()), revealItemInDir: vi.fn(() => Promise.resolve()) }));
+const companyStatus = (change: Partial<api.CompanyStatus> = {}): api.CompanyStatus => ({
+  joined: true, org_name: "Acme", console_url: "https://console.example.com", device_name: "Desk", group: "Office", plan_active: true, last_sync_at: 1, error: null, needs_rejoin: false, can_leave: true, unreachable: null,
+  policy: { viewers: "company", skip_prompt: false, allow_control: null, allow_files: null, allow_clipboard: null, allow_audio: null, allow_forwarding: null, record_sessions: true, idle_timeout_minutes: 30, allowed_hours: null, prevent_leave: false },
+  relays: [{ url: "wss://eu.example.com/ws", region: "Frankfurt" }], allowed_viewers: [], directory: [{ peer_id: "555666777", name: "Front desk", group: "Shops", os: "windows", online: true }], unsent_events: 0, relays_online: [], saved_passwords: [], ...change,
+});
 describe("Home", () => {
+  it("shows nothing about a company on a personal device", async () => {
+    render(<Home status="online" onConnect={vi.fn()} />);
+    await screen.findByText("123456789");
+    expect(screen.queryByRole("region", { name: "Company devices" })).toBeNull();
+    openSettings("Security");
+    await screen.findByLabelText("Allowed device ID");
+    expect(screen.queryByText(/Managed by/)).toBeNull();
+    expect((screen.getByLabelText("Allowed device ID") as HTMLInputElement).closest("fieldset")?.disabled).toBe(false);
+  });
+  it("lists company devices and asks for the password to connect", async () => {
+    vi.mocked(api.getCompanyStatus).mockResolvedValue(companyStatus());
+    const onConnect = vi.fn(() => Promise.resolve());
+    render(<Home status="online" onConnect={onConnect} />);
+    const list = await screen.findByRole("region", { name: "Company devices" });
+    fireEvent.click(within(list).getByRole("button", { name: "Connect to Front desk" }));
+    expect((screen.getByLabelText("Remote device ID") as HTMLInputElement).value).toBe("555666777");
+    const popup = screen.getByRole("dialog", { name: "Enter device password" });
+    expect(within(popup).getByText("Front desk")).toBeTruthy();
+    fireEvent.change(within(popup).getByLabelText("Device password"), { target: { value: "secret" } });
+    fireEvent.click(within(popup).getByRole("button", { name: "Connect" }));
+    await waitFor(() => expect(onConnect).toHaveBeenCalledWith("555666777", "secret"));
+  });
+  it("remembers and forgets passwords of company devices", async () => {
+    vi.mocked(api.getCompanyStatus).mockResolvedValueOnce(companyStatus()).mockResolvedValueOnce(companyStatus({ saved_passwords: ["555666777"] })).mockResolvedValue(companyStatus());
+    const onConnect = vi.fn(() => Promise.resolve());
+    render(<Home status="online" onConnect={onConnect} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Connect to Front desk" }));
+    const popup = screen.getByRole("dialog", { name: "Enter device password" });
+    fireEvent.change(within(popup).getByLabelText("Device password"), { target: { value: "secret" } });
+    fireEvent.click(within(popup).getByRole("checkbox", { name: "Remember password for this device" }));
+    fireEvent.click(within(popup).getByRole("button", { name: "Connect" }));
+    await waitFor(() => expect(api.setContactPassword).toHaveBeenCalledWith("555666777", "secret"));
+    const forget = await screen.findByRole("button", { name: "Forget the saved password for Front desk" });
+    // The next connection doesn't ask.
+    await waitFor(() => expect((screen.getByRole("button", { name: "Connect to Front desk" }) as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(screen.getByRole("button", { name: "Connect to Front desk" }));
+    await waitFor(() => expect(onConnect).toHaveBeenLastCalledWith("555666777", ""));
+    await waitFor(() => expect((forget as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(forget);
+    await waitFor(() => expect(api.setContactPassword).toHaveBeenLastCalledWith("555666777", null));
+    await waitFor(() => expect(screen.queryByRole("button", { name: /Forget the saved password/ })).toBeNull());
+  });
+  it("uses an invite link's relay only for the device it names", async () => {
+    const onConnect = vi.fn(() => Promise.resolve());
+    render(<Home status="online" onConnect={onConnect} />);
+    await screen.findByText("123456789");
+    const field = screen.getByLabelText("Remote device ID") as HTMLInputElement;
+    const connect = async () => {
+      fireEvent.click(screen.getByRole("button", { name: /^Connect/ }));
+      const popup = await screen.findByRole("dialog", { name: "Enter device password" });
+      const named = within(popup).queryByText(/The invite link names the relay/) !== null;
+      fireEvent.change(within(popup).getByLabelText("Device password"), { target: { value: "secret" } });
+      fireEvent.click(within(popup).getByRole("button", { name: "Connect" }));
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      return named;
+    };
+    fireEvent.paste(field, { clipboardData: { getData: () => "opendesk://connect?id=905218437&relay=wss%3A%2F%2Feu.example.com%2Fws" } });
+    expect(await connect()).toBe(true);
+    await waitFor(() => expect(onConnect).toHaveBeenLastCalledWith("905218437", "secret", "wss://eu.example.com/ws"));
+    await screen.findByRole("button", { name: "Connect" });
+    fireEvent.change(field, { target: { value: "987654321" } });
+    expect(await connect()).toBe(false);
+    await waitFor(() => expect(onConnect).toHaveBeenLastCalledWith("987654321", "secret"));
+  });
+  it("says how the relay is chosen", async () => {
+    render(<Home status="online" onConnect={vi.fn()} />);
+    await screen.findByText("123456789");
+    openSettings("Network");
+    expect(screen.getByText(/registers on the first one in the list that works/)).toBeTruthy();
+    act(() => vi.mocked(api.onCompanyStatus).mock.calls[0][0](companyStatus()));
+    expect(await screen.findByText(/reached on every company relay/)).toBeTruthy();
+  });
+  it("offers the Windows sign-in service in a company too, and updates it", async () => {
+    vi.mocked(api.getCompanyStatus).mockResolvedValue(companyStatus());
+    vi.mocked(api.getWindowsServiceStatus).mockResolvedValue({ supported: true, installed: false, running: false, needs_update: null });
+    const on = { supported: true, installed: true, running: true, needs_update: null };
+    vi.mocked(api.installWindowsService).mockRejectedValueOnce("Nothing was changed: Windows' administrator prompt was declined.").mockResolvedValue(on);
+    const notify = vi.fn();
+    render(<NotifyContext.Provider value={notify}><Home status="offline" onConnect={vi.fn()} /></NotifyContext.Provider>);
+    await screen.findByRole("region", { name: "Company devices" });
+    expect(screen.getByRole("button", { name: "Start hosting" })).toBeTruthy();
+    openSettings("Access");
+    const toggle = await screen.findByRole("checkbox", { name: "Run OpenDesk at the Windows sign-in screen" }) as HTMLInputElement;
+    expect(toggle.disabled).toBe(false);
+    fireEvent.click(toggle);
+    await waitFor(() => expect(notify).toHaveBeenCalledWith("Nothing was changed: Windows' administrator prompt was declined.", "error"));
+    expect(toggle.checked).toBe(false);
+    fireEvent.click(toggle);
+    await waitFor(() => expect(toggle.checked).toBe(true));
+    // The app isn't offline: the service hosts instead.
+    expect(screen.getByText("Hosted by the sign-in service")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Start hosting" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Update service" })).toBeNull();
+    act(() => vi.mocked(api.onWindowsServiceStatus).mock.calls[0][0]({ ...on, needs_update: "Your settings have changed since the sign-in service was set up.", ctrl_alt_del_blocked: true }));
+    expect(screen.getByText(/can't send Ctrl\+Alt\+Del/)).toBeTruthy();
+    expect(screen.getByRole("alert").textContent).toMatch(/settings have changed/);
+    fireEvent.click(screen.getByRole("button", { name: "Update service" }));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Update service" })).toBeNull());
+    expect(api.installWindowsService).toHaveBeenCalledTimes(3);
+  });
+  it("locks what the company manages and unlocks it after leaving", async () => {
+    vi.mocked(api.getCompanyStatus).mockResolvedValue(companyStatus());
+    render(<Home status="online" onConnect={vi.fn()} />);
+    await screen.findByRole("region", { name: "Company devices" });
+    openSettings("Security");
+    const newId = () => screen.getByLabelText("Allowed device ID").closest("fieldset") as HTMLFieldSetElement;
+    await waitFor(() => expect(newId().disabled).toBe(true));
+    // Hours are still the user's.
+    expect((screen.getByRole("group", { name: "Allowed hours" }) as HTMLFieldSetElement).disabled).toBe(false);
+    expect((screen.getByLabelText(/Disconnect after minutes/) as HTMLSelectElement).disabled).toBe(true);
+    expect(screen.getAllByText("Managed by Acme")).toHaveLength(2);
+    fireEvent.click(screen.getByRole("button", { name: "Network" }));
+    expect((screen.getByLabelText("Relay URLs") as HTMLTextAreaElement).readOnly).toBe(true);
+    expect(screen.queryByRole("button", { name: "Save relay list" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Recordings" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Host recordings" }));
+    expect((screen.getByLabelText("Record incoming sessions") as HTMLInputElement).disabled).toBe(true);
+
+    vi.mocked(api.getConfig).mockResolvedValue({ relay_url: "wss://own", relay_urls: ["wss://own"], recent_ids: [], clipboard_sync: false, allow_virtual_displays: true });
+    act(() => vi.mocked(api.onCompanyStatus).mock.calls[0][0](companyStatus({ joined: false, org_name: "", policy: null, relays: [], directory: [] })));
+    fireEvent.click(screen.getByRole("button", { name: "Network" }));
+    await waitFor(() => expect((screen.getByLabelText("Relay URLs") as HTMLTextAreaElement).value).toBe("wss://own"));
+    expect(screen.getByRole("button", { name: "Save relay list" })).toBeTruthy();
+    expect(screen.queryByText("Managed by Acme")).toBeNull();
+  });
   afterEach(cleanup);
   // Settings controls now live behind the ⚙ Settings view and its tabs.
-  const openSettings = (tab?: "Access" | "Security" | "Network" | "Recordings" | "About") => {
+  const openSettings = (tab?: "Access" | "Security" | "Network" | "Recordings" | "Company" | "About") => {
     fireEvent.click(screen.getByRole("button", { name: /Settings/ }));
     if (tab) fireEvent.click(screen.getByRole("button", { name: tab }));
   };
@@ -26,8 +156,11 @@ describe("Home", () => {
     vi.mocked(api.listRecordings).mockResolvedValue([]);
     vi.mocked(api.getAccessRules).mockResolvedValue({ mode: "mark_known", allowed: [], hours: { enabled: false, rules: [] } });
     vi.mocked(api.getIdleTimeout).mockResolvedValue(0);
+    vi.mocked(api.getCompanyStatus).mockResolvedValue(companyStatus({ joined: false }));
+    vi.mocked(api.onCompanyStatus).mockReset().mockResolvedValue(() => {});
     vi.mocked(api.startHosting).mockResolvedValue(undefined); vi.mocked(api.connect).mockResolvedValue(undefined);
-    vi.mocked(api.getWindowsServiceStatus).mockResolvedValue({ supported: false, installed: false, running: false });
+    vi.mocked(api.getWindowsServiceStatus).mockResolvedValue({ supported: false, installed: false, running: false, needs_update: null });
+    vi.mocked(api.onWindowsServiceStatus).mockReset().mockResolvedValue(() => {}); vi.mocked(api.installWindowsService).mockReset(); vi.mocked(api.uninstallWindowsService).mockReset(); vi.mocked(api.setContactPassword).mockReset().mockResolvedValue(undefined);
     vi.mocked(api.getStartAtSignIn).mockResolvedValue(false); vi.mocked(api.setStartAtSignIn).mockResolvedValue(undefined);
     vi.mocked(api.onIdentityChanged).mockResolvedValue(() => {});
     vi.mocked(api.onContactMac).mockResolvedValue(() => {});

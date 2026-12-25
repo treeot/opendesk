@@ -22,16 +22,19 @@ pub const MIN_BITRATE: u32 = 2_000_000;
 /// Bitrate ceiling.
 pub const MAX_BITRATE: u32 = 20_000_000;
 
-/// A keyframe is forced at least this often, so a viewer that lost data
-/// without noticing still recovers.
+/// A keyframe is forced at least this often while the screen changes, so a
+/// viewer that lost data without noticing still recovers. A static screen
+/// gets one more keyframe after its last change, then none.
 pub const PERIODIC_KEYFRAME_INTERVAL: Duration = Duration::from_secs(10);
 /// Viewer keyframe requests closer than this to the last keyframe are
 /// ignored: the keyframe is most likely already on its way.
 pub const MIN_REQUESTED_KEYFRAME_SPACING: Duration = Duration::from_millis(250);
 /// On a static screen (no new captures) the last frame is re-encoded this
-/// often, which lets the encoder refine the picture and keeps the stream
-/// alive without spending bandwidth on identical frames at full rate.
+/// often, which lets the encoder refine the picture.
 pub const STATIC_REPEAT_INTERVAL: Duration = Duration::from_millis(250);
+/// Refinement repeats after each change; then nothing is sent until the
+/// next capture. Liveness comes from control keepalives, not video.
+pub const STATIC_REPEATS: u32 = 4;
 
 /// Size of the encoded stream for a capture of `width` x `height`.
 ///
@@ -62,19 +65,25 @@ pub fn stream_bitrate(width: u16, height: u16, fps: u32) -> u32 {
     u32::try_from(bits).unwrap_or(u32::MAX).clamp(MIN_BITRATE, MAX_BITRATE)
 }
 
-/// When the encoder must produce a keyframe: periodically, on accepted
-/// viewer requests, and never more often than requests deserve.
+/// When the encoder must produce a keyframe: periodically while the screen
+/// changes, on accepted viewer requests, and never more often than requests
+/// deserve.
 #[derive(Debug)]
 pub struct KeyframePolicy {
     last_keyframe: Instant,
     requested: bool,
+    /// A new frame was captured since the last keyframe.
+    changed: bool,
 }
 
 impl KeyframePolicy {
     /// A policy for an encoder that starts with a keyframe at `now`.
     pub fn new(now: Instant) -> Self {
-        Self { last_keyframe: now, requested: false }
+        Self { last_keyframe: now, requested: false, changed: false }
     }
+
+    /// A new frame was captured; the periodic keyframe applies again.
+    pub fn frame_changed(&mut self) { self.changed = true; }
 
     /// A viewer asked for a keyframe. Returns whether it was accepted
     /// (not rate limited).
@@ -88,17 +97,15 @@ impl KeyframePolicy {
 
     /// Whether the next encoded frame must be a keyframe.
     pub fn due(&self, now: Instant) -> bool {
-        self.due_after(now, PERIODIC_KEYFRAME_INTERVAL)
-    }
-
-    pub fn due_after(&self, now: Instant, interval: Duration) -> bool {
-        self.requested || now.saturating_duration_since(self.last_keyframe) >= interval
+        self.requested
+            || (self.changed && now.saturating_duration_since(self.last_keyframe) >= PERIODIC_KEYFRAME_INTERVAL)
     }
 
     /// A keyframe went out at `now` (forced or not).
     pub fn keyframe_sent(&mut self, now: Instant) {
         self.last_keyframe = now;
         self.requested = false;
+        self.changed = false;
     }
 }
 
@@ -148,18 +155,29 @@ impl BitrateFollower {
 }
 
 /// Whether the encode loop should encode now: on every fresh capture, when
-/// a keyframe is due, or to repeat a static frame. `since_last_encode` is
-/// `None` before the first encode.
-pub fn encode_due(fresh: bool, keyframe_due: bool, since_last_encode: Option<Duration>) -> bool {
-    fresh || keyframe_due || since_last_encode.is_none_or(|since| since >= STATIC_REPEAT_INTERVAL)
+/// a keyframe is due, or to repeat a static frame while `repeats_left`.
+/// `since_last_encode` is `None` before the first encode.
+pub fn encode_due(fresh: bool, keyframe_due: bool, since_last_encode: Option<Duration>, repeats_left: u32) -> bool {
+    fresh
+        || keyframe_due
+        || since_last_encode.is_none_or(|since| repeats_left > 0 && since >= STATIC_REPEAT_INTERVAL)
 }
 
 /// How long the encode loop may wait for a fresh capture before the static
 /// repeat is due, capped at `max_wait` so it keeps serving commands.
-pub fn capture_wait(since_last_encode: Option<Duration>, max_wait: Duration) -> Duration {
-    since_last_encode
-        .map_or(Duration::ZERO, |since| STATIC_REPEAT_INTERVAL.saturating_sub(since))
-        .min(max_wait)
+pub fn capture_wait(since_last_encode: Option<Duration>, repeats_left: u32, max_wait: Duration) -> Duration {
+    match since_last_encode {
+        None => Duration::ZERO,
+        Some(_) if repeats_left == 0 => max_wait,
+        Some(since) => STATIC_REPEAT_INTERVAL.saturating_sub(since).min(max_wait),
+    }
+}
+
+/// Time left before the next encode is allowed under a minimum `interval`
+/// between encodes (zero for none). The loop waits this out before taking
+/// a frame, so the newest capture is never taken and then dropped.
+pub fn interval_remaining(since_last_encode: Option<Duration>, interval: Duration) -> Duration {
+    since_last_encode.map_or(Duration::ZERO, |since| interval.saturating_sub(since))
 }
 
 /// Scales tightly packed BGRA `src` (`sw` x `sh`) to `dw` x `dh`.
@@ -315,9 +333,26 @@ mod tests {
     #[test]
     fn keyframe_policy_is_periodic() {
         let start = Instant::now();
-        let policy = KeyframePolicy::new(start);
+        let mut policy = KeyframePolicy::new(start);
+        policy.frame_changed();
         assert!(!policy.due(start + Duration::from_secs(9)));
         assert!(policy.due(start + PERIODIC_KEYFRAME_INTERVAL));
+    }
+
+    #[test]
+    fn a_static_screen_gets_no_periodic_keyframes() {
+        let start = Instant::now();
+        let mut policy = KeyframePolicy::new(start);
+        assert!(!policy.due(start + PERIODIC_KEYFRAME_INTERVAL * 3), "nothing changed since the first keyframe");
+        // One change: one more keyframe, then quiet again.
+        policy.frame_changed();
+        let due = start + PERIODIC_KEYFRAME_INTERVAL * 3;
+        assert!(policy.due(due));
+        policy.keyframe_sent(due);
+        assert!(!policy.due(due + PERIODIC_KEYFRAME_INTERVAL * 2));
+        // Requests are honoured on a static screen.
+        assert!(policy.request(due + PERIODIC_KEYFRAME_INTERVAL));
+        assert!(policy.due(due + PERIODIC_KEYFRAME_INTERVAL));
     }
 
     #[test]
@@ -341,27 +376,42 @@ mod tests {
     fn any_keyframe_restarts_the_periodic_timer() {
         let start = Instant::now();
         let mut policy = KeyframePolicy::new(start);
+        policy.frame_changed();
         policy.keyframe_sent(start + Duration::from_secs(8));
+        policy.frame_changed();
         assert!(!policy.due(start + PERIODIC_KEYFRAME_INTERVAL));
     }
 
     #[test]
     fn encoding_follows_captures_and_repeats_static_frames_slowly() {
         let short = Some(Duration::from_millis(5));
-        assert!(encode_due(false, false, None), "the first frame encodes at once");
-        assert!(encode_due(true, false, short), "fresh captures encode without waiting for a tick");
-        assert!(encode_due(false, true, short), "a due keyframe encodes on a static screen");
-        assert!(!encode_due(false, false, short));
-        assert!(encode_due(false, false, Some(STATIC_REPEAT_INTERVAL)));
+        let n = STATIC_REPEATS;
+        assert!(encode_due(false, false, None, 0), "the first frame encodes at once");
+        assert!(encode_due(true, false, short, 0), "fresh captures encode without waiting for a tick");
+        assert!(encode_due(false, true, short, 0), "a due keyframe encodes on a static screen");
+        assert!(!encode_due(false, false, short, n));
+        assert!(encode_due(false, false, Some(STATIC_REPEAT_INTERVAL), n));
+        assert!(!encode_due(false, false, Some(STATIC_REPEAT_INTERVAL * 10), 0), "repeats stop after a few");
     }
 
     #[test]
     fn capture_wait_ends_at_the_static_repeat() {
         let max = Duration::from_millis(20);
-        assert_eq!(capture_wait(None, max), Duration::ZERO);
-        assert_eq!(capture_wait(Some(Duration::ZERO), max), max);
-        assert_eq!(capture_wait(Some(STATIC_REPEAT_INTERVAL - Duration::from_millis(5)), max), Duration::from_millis(5));
-        assert_eq!(capture_wait(Some(Duration::from_secs(5)), max), Duration::ZERO);
+        let n = STATIC_REPEATS;
+        assert_eq!(capture_wait(None, n, max), Duration::ZERO);
+        assert_eq!(capture_wait(Some(Duration::ZERO), n, max), max);
+        assert_eq!(capture_wait(Some(STATIC_REPEAT_INTERVAL - Duration::from_millis(5)), n, max), Duration::from_millis(5));
+        assert_eq!(capture_wait(Some(Duration::from_secs(5)), n, max), Duration::ZERO);
+        assert_eq!(capture_wait(Some(Duration::from_secs(5)), 0, max), max, "no repeat left: just wait for captures");
+    }
+
+    #[test]
+    fn interval_remaining_counts_down_from_the_last_encode() {
+        let interval = Duration::from_millis(66);
+        assert_eq!(interval_remaining(None, interval), Duration::ZERO);
+        assert_eq!(interval_remaining(Some(Duration::from_millis(16)), interval), Duration::from_millis(50));
+        assert_eq!(interval_remaining(Some(Duration::from_millis(100)), interval), Duration::ZERO);
+        assert_eq!(interval_remaining(Some(Duration::from_millis(1)), Duration::ZERO), Duration::ZERO);
     }
 
     #[test]

@@ -1,4 +1,5 @@
 mod access;
+mod company;
 mod config;
 mod contacts;
 mod permissions;
@@ -14,6 +15,7 @@ mod machine;
 mod menu;
 mod tunnel;
 mod startup;
+mod user_files;
 mod vdriver;
 mod windows_service;
 #[cfg(windows)]
@@ -26,7 +28,7 @@ use host_core::audit::{kind as audit_kind, AuditEvent};
 use host_core::{clipboard::{ArboardBackend, ClipboardSync}, datachan::{FileRouter, IncomingTransfer}, filexfer::{ConsentDecision, FileReceiver, FileSink, FileSource, FileSender, FlowTimeouts, TransferGate}, roles::DataHandle, transport::reliable::ReliableSender};
 use protocol::{chat::ChatMsg, clipboard::ClipboardContent, control::{Control, MonitorInfo}, crypto::{Opener, Sealer}, datamsg::DataMsg, filexfer::FileMsg, Tag};
 use serde::Serialize;
-use std::{collections::HashMap, fs, fs::OpenOptions, io, path::{Path, PathBuf}, sync::{atomic::{AtomicBool, Ordering}, mpsc as std_mpsc, Arc, Mutex}, time::{Duration, Instant}};
+use std::{collections::{BTreeSet, HashMap}, fs, fs::OpenOptions, io, path::{Path, PathBuf}, sync::{atomic::{AtomicBool, Ordering}, mpsc as std_mpsc, Arc, Mutex}, time::{Duration, Instant}};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::{mpsc, oneshot};
 pub(crate) use events::*;
@@ -63,16 +65,99 @@ struct RuntimeState {
     clipboard_thread: Option<ClipboardThread>,
     /// Relays currently refusing this device's ID; see `host::identity_conflict`.
     identity_conflicts: Vec<IdentityConflict>,
+    /// The company relays this host waits on, or the one its session uses.
+    relays_online: BTreeSet<String>,
+    /// The company relays that didn't take this host the last time.
+    relays_failing: BTreeSet<String>,
     /// Host-enforced permissions for the currently connected viewer. Shared with
-    /// the session paths so flipping one takes effect live. Reset to all-on when
-    /// a session starts.
+    /// the session paths so flipping one takes effect live. Every session gets
+    /// a set of its own, so nothing still queued in an ended session can use a
+    /// permission that was off for it.
     viewer_permissions: ViewerPermissions,
     /// Ends the current host session (without stopping hosting) when fired; see
     /// `disconnect_viewer`. Present only while a session is active.
     disconnect_viewer: Option<oneshot::Sender<()>>,
+    /// The hosted session from pairing to its end, for the company's rules.
+    hosted: Option<HostedSession>,
+    company: company::CompanyStore,
+    company_task: Option<tauri::async_runtime::JoinHandle<()>>,
     /// The viewer connected to this host, while its data channel is up. Audit
     /// events about file access and permissions name it.
     hosted_peer: Option<String>,
+    /// Whether the company's relay checked that viewer's ID; `None` outside a
+    /// company.
+    hosted_verified: Option<bool>,
+}
+
+/// Who is connected to this host and the relay it came through.
+struct HostedSession {
+    peer_id: String,
+    origin: company::Origin,
+}
+
+impl RuntimeState {
+    fn new(config: ConfigStore, contacts: ContactStore, company: company::CompanyStore) -> Self {
+        let clipboard_sync = config.config.clipboard_sync;
+        Self {
+            config,
+            contacts,
+            password: None,
+            host_thread: None,
+            host_starting: None,
+            viewer_task: None,
+            viewer_stop: None,
+            viewer_input: None,
+            pending_request: None,
+            pending_file_requests: HashMap::new(),
+            file_outgoing: None,
+            file_sealer: None,
+            control_sender: None,
+            control_sealer: None,
+            file_router: None,
+            upload_dir: Arc::new(Mutex::new(None)),
+            clipboard_enabled: Arc::new(AtomicBool::new(clipboard_sync)),
+            audio_muted: Arc::new(AtomicBool::new(false)),
+            clipboard_thread: None,
+            identity_conflicts: Vec::new(),
+            relays_online: BTreeSet::new(),
+            relays_failing: BTreeSet::new(),
+            viewer_permissions: ViewerPermissions::new(),
+            disconnect_viewer: None,
+            hosted: None,
+            company,
+            company_task: None,
+            hosted_peer: None,
+            hosted_verified: None,
+        }
+    }
+
+    /// Permissions for a new hosted session: the defaults minus what the
+    /// company forbids.
+    pub(crate) fn start_viewer_permissions(&mut self) {
+        self.viewer_permissions = ViewerPermissions::new();
+        for capability in self.company.blocked_capabilities() {
+            if let Some(flag) = self.viewer_permissions.flag(capability) {
+                flag.store(false, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// The viewer permissions with what the company locked.
+    pub(crate) fn permissions_event(&self) -> ViewerPermissionsEvent {
+        let locked = self.company.blocked_capabilities();
+        let managed_by = (!locked.is_empty()).then(|| self.company.org_name().to_owned());
+        ViewerPermissionsEvent { locked, managed_by, ..self.viewer_permissions.snapshot() }
+    }
+
+    /// Flip one viewer permission. The company's limits can't be lifted.
+    pub(crate) fn set_permission(&self, capability: &str, allowed: bool) -> Result<ViewerPermissionsEvent, String> {
+        let flag = self.viewer_permissions.flag(capability).ok_or_else(|| format!("unknown capability: {capability}"))?;
+        if allowed && !self.company.allows(capability) {
+            return Err(self.company.refuse_change());
+        }
+        flag.store(allowed, Ordering::Relaxed);
+        Ok(self.permissions_event())
+    }
 }
 
 /// The four host-enforced capabilities a connected viewer may use. Each is a
@@ -101,12 +186,11 @@ impl ViewerPermissions {
         }
     }
 
-    /// Back to defaults for a new session: everything on except forwarding.
-    pub(crate) fn reset(&self) {
-        for flag in [&self.control, &self.files, &self.clipboard, &self.audio] {
-            flag.store(true, Ordering::Relaxed);
+    /// Turn everything off for good: the session these belong to is ending.
+    pub(crate) fn revoke(&self) {
+        for flag in [&self.control, &self.files, &self.clipboard, &self.audio, &self.forwarding] {
+            flag.store(false, Ordering::Relaxed);
         }
-        self.forwarding.store(false, Ordering::Relaxed);
     }
 
     /// The atomic for one capability name, or `None` if the name is unknown.
@@ -128,6 +212,8 @@ impl ViewerPermissions {
             clipboard: self.clipboard.load(Ordering::Relaxed),
             audio: self.audio.load(Ordering::Relaxed),
             forwarding: self.forwarding.load(Ordering::Relaxed),
+            locked: Vec::new(),
+            managed_by: None,
         }
     }
 }
@@ -225,7 +311,8 @@ fn spawn_clipboard_thread(
     let join = std::thread::spawn(move || {
         // Only the host announces copied files; the viewer's stay private.
         let shared = clipfiles::shared_files().clone();
-        let mut sync = if is_host { ClipboardSync::new(backend).with_file_sharing(shared.clone()) } else { ClipboardSync::new(backend) };
+        let sync = ClipboardSync::new(backend).with_file_access(user_files::here);
+        let mut sync = if is_host { sync.with_file_sharing(shared.clone()) } else { sync };
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
         let Ok(runtime) = runtime else { return };
         loop {
@@ -260,7 +347,7 @@ fn dispatch_data(
     clipboard_tx: Option<std_mpsc::Sender<ClipboardCommand>>,
     data_sender: ReliableSender,
     data_sealer: Arc<Mutex<Sealer>>,
-    files_allowed: Arc<std::sync::atomic::AtomicBool>,
+    permissions: ViewerPermissions,
     is_host: bool,
 ) -> (Arc<FileRouter>, mpsc::Receiver<IncomingTransfer>) {
     let (router, offers) = FileRouter::new();
@@ -268,7 +355,7 @@ fn dispatch_data(
     let chat_app = app.clone();
     let browse_app = app.clone();
     let tunnel_manager = app.state::<Arc<tunnel::TunnelManager>>().inner().clone();
-    let forwarding = app.state::<AppState>().lock().viewer_permissions.forwarding.clone();
+    let forwarding = permissions.forwarding.clone();
     tauri::async_runtime::spawn(host_core::datachan::dispatch_data(
         incoming,
         move |sealed: &[u8]| lock_unpoisoned(&opener).open(&[Tag::Data as u8], sealed),
@@ -284,7 +371,7 @@ fn dispatch_data(
             if let Some(sender) = &clipboard_tx { let _ = sender.send(ClipboardCommand::Apply(message.content)); }
         },
         move |message| emit(&chat_app, "chat_message", ChatMessage { text: message.text }),
-        move |message| handle_browse(&browse_app, &data_sender, &data_sealer, &files_allowed, is_host, message),
+        move |message| handle_browse(&browse_app, &data_sender, &data_sealer, &permissions, is_host, message),
         move |message| tunnel::handle(&tunnel_manager, is_host, &forwarding, message),
     ));
     (router, offers)
@@ -297,10 +384,11 @@ fn handle_browse(
     app: &AppHandle,
     sender: &ReliableSender,
     sealer: &Arc<Mutex<Sealer>>,
-    files_allowed: &Arc<std::sync::atomic::AtomicBool>,
+    permissions: &ViewerPermissions,
     is_host: bool,
     message: protocol::browse::BrowseMsg,
 ) {
+    let files_allowed = &permissions.files;
     use protocol::browse::BrowseMsg;
     use protocol::datamsg::DataMsg;
     // Request kinds (ListDir/Pull/SetUploadDir) only act on the host; reply kinds
@@ -320,10 +408,10 @@ fn handle_browse(
                 let reply = if !allowed {
                     BrowseMsg::BrowseError { req, message: "The other computer turned off file access.".into() }
                 } else {
-                    match tauri::async_runtime::spawn_blocking(move || host_core::browse::list_dir(&path)).await {
+                    match user_files::blocking(move || host_core::browse::list_dir(&path)).await {
                         Ok(Ok((shown, entries))) => BrowseMsg::DirListing { req, path: shown, entries },
                         Ok(Err(error)) => BrowseMsg::BrowseError { req, message: error },
-                        Err(_) => BrowseMsg::BrowseError { req, message: "could not read that folder".into() },
+                        Err(error) => BrowseMsg::BrowseError { req, message: error },
                     }
                 };
                 let sealed = lock_unpoisoned(&sealer).seal(&[Tag::Data as u8], &DataMsg::Browse(reply).to_bytes());
@@ -354,7 +442,7 @@ fn handle_browse(
             let slot = { app.state::<AppState>().lock().upload_dir.clone() };
             *lock_unpoisoned(&slot) = if dir.is_empty() { None } else { Some(dir) };
         }
-        BrowseMsg::PullClipboard { req, seq, index } => clipfiles::serve_clipboard_pull(app, req, seq, index, files_allowed),
+        BrowseMsg::PullClipboard { req, seq, index } => clipfiles::serve_clipboard_pull(app, req, seq, index, permissions),
         BrowseMsg::PasteNext { batch } => {
             if files_allowed.load(std::sync::atomic::Ordering::Relaxed) { clipfiles::arm_paste(batch); }
         }
@@ -391,7 +479,7 @@ fn mutate_remote(
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let result = if allowed {
-            tauri::async_runtime::spawn_blocking(operation).await.unwrap_or_else(|_| Err("could not update that item".into()))
+            user_files::blocking(operation).await.and_then(|done| done)
         } else { Err("The other computer turned off file access.".into()) };
         let detail = match (&result, allowed) {
             (Ok(()), _) => "done".to_owned(),
@@ -410,18 +498,18 @@ fn mutate_remote(
 
 fn activate_data_channel(app: &AppHandle, handle: DataHandle, from: String, is_host: bool) {
     let DataHandle { sender, receiver, sealer, opener, control_sender, control_sealer, .. } = handle;
-    let (enabled, clipboard_allowed) = {
+    let (enabled, permissions) = {
         let state = app.state::<AppState>();
         let state = state.lock();
-        (state.clipboard_enabled.clone(), state.viewer_permissions.clipboard.clone())
+        (state.clipboard_enabled.clone(), state.viewer_permissions.clone())
     };
-    let files_allowed = { app.state::<AppState>().lock().viewer_permissions.files.clone() };
+    let files_allowed = permissions.files.clone();
     let sealer = Arc::new(Mutex::new(sealer));
     // Port forwarding shares the sealed data channel; bind it for this session.
     app.state::<Arc<tunnel::TunnelManager>>().activate(sender.clone(), sealer.clone());
-    let clipboard_thread = spawn_clipboard_thread(sender.clone(), sealer.clone(), enabled, clipboard_allowed, is_host);
+    let clipboard_thread = spawn_clipboard_thread(sender.clone(), sealer.clone(), enabled, permissions.clipboard.clone(), is_host);
     let clipboard_tx = clipboard_thread.as_ref().map(|(tx, _)| tx.clone());
-    let (file_router, offers) = dispatch_data(app.clone(), receiver, Arc::new(Mutex::new(opener)), clipboard_tx, sender.clone(), sealer.clone(), files_allowed, is_host);
+    let (file_router, offers) = dispatch_data(app.clone(), receiver, Arc::new(Mutex::new(opener)), clipboard_tx, sender.clone(), sealer.clone(), permissions, is_host);
     let state = app.state::<AppState>();
     let mut state = state.lock();
     state.file_outgoing = Some(sender);
@@ -432,19 +520,29 @@ fn activate_data_channel(app: &AppHandle, handle: DataHandle, from: String, is_h
     state.clipboard_thread = clipboard_thread.map(|(command_tx, join)| ClipboardThread { command_tx, join });
     state.hosted_peer = is_host.then(|| from.clone());
     drop(state);
-    spawn_file_receiver(app.clone(), offers, from, is_host);
+    spawn_file_receiver(app.clone(), offers, from, files_allowed, is_host);
 }
 
+/// Where this process keeps its settings, logs and session recordings: the
+/// user's app data folder, or the sign-in service's own.
+struct DataDir(PathBuf);
+
+fn data_dir(app: &AppHandle) -> PathBuf { app.state::<DataDir>().0.clone() }
+
 /// The host audit log, under the app's data folder.
-fn audit_log_path(app: &AppHandle) -> Option<PathBuf> {
-    app.path().app_data_dir().ok().map(|dir| dir.join("logs").join("audit.jsonl"))
+fn audit_log_path(app: &AppHandle) -> PathBuf {
+    data_dir(app).join("logs").join("audit.jsonl")
 }
 
 /// Append one event to the host audit log. A write failure is logged, never
-/// surfaced: auditing must not break the session.
+/// surfaced: auditing must not break the session. In a company the event also
+/// waits for the console.
 fn write_audit(app: &AppHandle, event: &AuditEvent) {
-    let Some(path) = audit_log_path(app) else { return };
-    if let Err(error) = host_core::audit::append(path, event) {
+    let written = user_files::as_this_process(|| {
+        app.state::<company::audit_queue::AuditQueue>().push(event);
+        host_core::audit::append(audit_log_path(app), event)
+    });
+    if let Err(error) = written {
         log::warn!("could not write audit event: {error}");
     }
 }
@@ -453,8 +551,14 @@ fn write_audit(app: &AppHandle, event: &AuditEvent) {
 /// Does nothing unless this app is hosting a session, so the same file code
 /// can run on a viewer without writing host audit entries.
 fn audit_hosted(app: &AppHandle, mut event: AuditEvent) {
-    let Some(peer) = app.state::<AppState>().lock().hosted_peer.clone() else { return };
+    let (peer, verified) = {
+        let state = app.state::<AppState>();
+        let state = state.lock();
+        (state.hosted_peer.clone(), state.hosted_verified)
+    };
+    let Some(peer) = peer else { return };
     event.peer_id.get_or_insert(peer);
+    event.verified = verified;
     write_audit(app, &event);
 }
 
@@ -522,14 +626,15 @@ fn rotate_session_password(app: &AppHandle) -> String {
 #[tauri::command]
 fn get_config(state: tauri::State<'_, AppState>) -> AppConfig {
     let state = state.lock();
+    let relay_urls = company::sync::effective_relays(&state);
     AppConfig {
-        relay_url: state.config.config.relay_url.clone(),
-        relay_urls: state.config.config.relay_urls.clone(),
+        relay_url: if state.company.relay_urls().is_some() { relay_urls[0].clone() } else { state.config.config.relay_url.clone() },
+        relay_urls,
         recent_ids: state.config.config.recent_ids.clone(),
         clipboard_sync: state.config.config.clipboard_sync,
         allow_virtual_displays: state.config.config.allow_virtual_displays,
         recordings_max_bytes: state.config.config.recordings_max_bytes,
-        record_incoming_sessions: state.config.config.record_incoming_sessions,
+        record_incoming_sessions: state.company.record_sessions().unwrap_or(state.config.config.record_incoming_sessions),
     }
 }
 #[tauri::command]
@@ -543,14 +648,28 @@ fn list_contacts(state: tauri::State<'_, AppState>) -> Vec<Contact> {
     contacts
 }
 #[tauri::command]
-fn set_contact_password(peer_id: String, password: Option<String>) -> Result<(), String> {
+fn set_contact_password(app: AppHandle, peer_id: String, password: Option<String>) -> Result<(), String> {
     if peer_id.len() != 9 || !peer_id.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err("peer ID must be 9 digits".into());
     }
-    match password {
-        Some(password) if !password.is_empty() => unattended::save_contact_password(&unattended::Keyring, &peer_id, &password),
-        _ => unattended::delete_contact_password(&unattended::Keyring, &peer_id),
+    let password = password.filter(|password| !password.is_empty());
+    match &password {
+        Some(password) => unattended::save_contact_password(&unattended::Keyring, &peer_id, password)?,
+        None => unattended::delete_contact_password(&unattended::Keyring, &peer_id)?,
     }
+    remember_company_password(&app, &peer_id, password.is_some());
+    Ok(())
+}
+/// Keep track of the company devices with a saved password, which have no
+/// address book entry to go by.
+fn remember_company_password(app: &AppHandle, peer_id: &str, saved: bool) {
+    let changed = {
+        let state = app.state::<AppState>();
+        let mut state = state.lock();
+        let listed = saved && state.company.knows_device(peer_id);
+        state.config.set_company_password_saved(peer_id, listed)
+    };
+    if changed { company::sync::emit_status(app); }
 }
 #[tauri::command]
 fn list_allowed(state: tauri::State<'_, AppState>) -> Vec<String> {
@@ -561,11 +680,19 @@ fn add_allowed(state: tauri::State<'_, AppState>, peer_id: String) -> Result<(),
     if peer_id.len() != 9 || !peer_id.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err("peer ID must be 9 digits".into());
     }
-    state.lock().config.add_allow(&peer_id).map_err(|error| error.to_string())
+    let mut state = state.lock();
+    if state.company.manages_viewers() {
+        return Err(state.company.refuse_change());
+    }
+    state.config.add_allow(&peer_id).map_err(|error| error.to_string())
 }
 #[tauri::command]
 fn remove_allowed(state: tauri::State<'_, AppState>, peer_id: String) -> Result<(), String> {
-    state.lock().config.remove_allow(&peer_id).map_err(|error| error.to_string())
+    let mut state = state.lock();
+    if state.company.manages_viewers() {
+        return Err(state.company.refuse_change());
+    }
+    state.config.remove_allow(&peer_id).map_err(|error| error.to_string())
 }
 #[tauri::command]
 fn add_contact(
@@ -602,13 +729,21 @@ fn wake_contact(state: tauri::State<'_, AppState>, peer_id: String) -> Result<()
         .ok_or("No MAC address saved for this device.")?;
     host_core::wol::wake(&mac).map_err(|e| e.to_string())
 }
+/// Save the user's own relays, unless the company's are in use.
+fn save_relays(state: &AppState, urls: Vec<String>) -> Result<(), String> {
+    let mut state = state.lock();
+    if state.company.relay_urls().is_some() {
+        return Err(state.company.refuse_change());
+    }
+    state.config.set_relays(urls)
+}
 #[tauri::command]
 fn set_relay(state: tauri::State<'_, AppState>, app: AppHandle, url: String) -> Result<(), String> {
     let url = url.trim().to_owned();
     if url.is_empty() {
         return Err("relay URL cannot be empty".into());
     }
-    state.lock().config.set_relays(vec![url.clone()])?;
+    save_relays(&state, vec![url.clone()])?;
     prune_identity_conflicts(&app, Some(&[url]));
     notify_relays_changed();
     Ok(())
@@ -616,14 +751,14 @@ fn set_relay(state: tauri::State<'_, AppState>, app: AppHandle, url: String) -> 
 #[tauri::command]
 fn set_relays(state: tauri::State<'_, AppState>, app: AppHandle, urls: Vec<String>) -> Result<(), String> {
     let urls: Vec<String> = urls.into_iter().map(|url| url.trim().to_owned()).filter(|url| !url.is_empty()).collect();
-    state.lock().config.set_relays(urls.clone())?;
+    save_relays(&state, urls.clone())?;
     prune_identity_conflicts(&app, Some(&urls));
     notify_relays_changed();
     Ok(())
 }
 #[tauri::command]
 fn list_relays(state: tauri::State<'_, AppState>) -> Vec<String> {
-    state.lock().config.config.relay_urls.clone()
+    company::sync::effective_relays(&state.lock())
 }
 #[tauri::command]
 fn get_unattended_status(state: tauri::State<'_, AppState>) -> UnattendedStatus {
@@ -632,28 +767,7 @@ fn get_unattended_status(state: tauri::State<'_, AppState>) -> UnattendedStatus 
 
 #[tauri::command]
 fn get_audit_events(app: AppHandle) -> Result<Vec<host_core::audit::AuditEvent>, String> {
-    let path = audit_log_path(&app).ok_or("could not find the app data folder")?;
-    host_core::audit::recent(path, 200).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn windows_service_status() -> windows_service::ServiceStatus { windows_service::status() }
-
-#[tauri::command]
-fn install_windows_service(app: AppHandle) -> Result<windows_service::ServiceStatus, String> {
-    let data_dir = app.path().app_data_dir().map_err(|error| error.to_string())?;
-    #[cfg(windows)]
-    unattended::stage_machine_store(&data_dir)?;
-    windows_service::install(&data_dir)?;
-    windows_service::start()
-}
-
-#[tauri::command]
-fn uninstall_windows_service() -> Result<windows_service::ServiceStatus, String> {
-    let status = windows_service::uninstall()?;
-    #[cfg(windows)]
-    unattended::clear_machine_store();
-    Ok(status)
+    host_core::audit::recent(audit_log_path(&app), 200).map_err(|e| e.to_string())
 }
 
 fn unattended_status(config: &config::Config) -> UnattendedStatus {
@@ -691,40 +805,37 @@ fn random_base32_secret() -> String {
 /// `confirm_unattended_2fa` checks a code from the authenticator. Asking again
 /// while one is pending returns the same secret instead of a new one.
 #[tauri::command]
-fn set_unattended_2fa(
-    state: tauri::State<'_, AppState>,
-    pending: tauri::State<'_, unattended::PendingTotp>,
-    enabled: bool,
-) -> Result<Option<TotpEnrollment>, String> {
-    let mut state = state.lock();
-    let mut pending = pending.lock();
-    if enabled {
-        if !state.config.config.unattended_enabled {
-            return Err("turn on unattended access before adding two-factor".into());
+async fn set_unattended_2fa(app: AppHandle, enabled: bool) -> Result<Option<TotpEnrollment>, String> {
+    let next = {
+        let state = app.state::<AppState>();
+        let mut state = state.lock();
+        let pending = app.state::<unattended::PendingTotp>();
+        let mut pending = pending.lock();
+        if enabled {
+            if !state.config.config.unattended_enabled {
+                return Err("turn on unattended access before adding two-factor".into());
+            }
+            if unattended::twofa_active(&unattended::Keyring, &state.config.config) {
+                return Err("two-factor is already enabled".into());
+            }
+            let secret = pending.get_or_insert_with(random_base32_secret).clone();
+            let uri = unattended::otpauth_uri(&state.config.ensure_identity(), &secret);
+            let (qr_width, qr_modules) = unattended::qr_modules(&uri)?;
+            return Ok(Some(TotpEnrollment { uri, secret, qr_width, qr_modules }));
         }
-        if unattended::twofa_active(&unattended::Keyring, &state.config.config) {
-            return Err("two-factor is already enabled".into());
-        }
-        let secret = pending.get_or_insert_with(random_base32_secret).clone();
-        let uri = unattended::otpauth_uri(&state.config.ensure_identity(), &secret);
-        let (qr_width, qr_modules) = unattended::qr_modules(&uri)?;
-        Ok(Some(TotpEnrollment { uri, secret, qr_width, qr_modules }))
-    } else {
         *pending = None;
-        unattended::disable_twofa(&unattended::Keyring, &mut state.config.config)?;
-        state.config.save().map_err(|error| error.to_string())?;
-        Ok(None)
-    }
+        state.config.config.with(|next| next.unattended_twofa_enabled = false)
+    };
+    windows_service::push(&app, next, windows_service::NewSecrets::default()).await?;
+    let state = app.state::<AppState>();
+    let mut state = state.lock();
+    unattended::disable_twofa(&unattended::Keyring, &mut state.config.config)?;
+    state.config.save().map_err(|error| error.to_string())?;
+    Ok(None)
 }
 #[tauri::command]
-fn confirm_unattended_2fa(
-    state: tauri::State<'_, AppState>,
-    pending: tauri::State<'_, unattended::PendingTotp>,
-    code: String,
-) -> Result<UnattendedStatus, String> {
-    let mut state = state.lock();
-    let mut pending = pending.lock();
-    let secret = pending.clone().ok_or("no two-factor setup is in progress")?;
+async fn confirm_unattended_2fa(app: AppHandle, code: String) -> Result<UnattendedStatus, String> {
+    let secret = app.state::<unattended::PendingTotp>().lock().clone().ok_or("no two-factor setup is in progress")?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|error| error.to_string())?
@@ -732,9 +843,13 @@ fn confirm_unattended_2fa(
     if !host_core::roles::totp_is_valid(&secret, code.trim(), now) {
         return Err("invalid 2FA code".into());
     }
+    let next = app.state::<AppState>().lock().config.config.with(|next| next.unattended_twofa_enabled = true);
+    windows_service::push(&app, next, windows_service::NewSecrets { totp: Some(secret.clone()), ..Default::default() }).await?;
+    let state = app.state::<AppState>();
+    let mut state = state.lock();
     unattended::enable_twofa(&unattended::Keyring, &mut state.config.config, &secret)?;
     state.config.save().map_err(|error| error.to_string())?;
-    *pending = None;
+    *app.state::<unattended::PendingTotp>().lock() = None;
     Ok(unattended_status(&state.config.config))
 }
 /// Unattended access skips the approval prompt, so its password is the only
@@ -796,18 +911,17 @@ fn validate_unattended_password(password: &str) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn set_unattended_access(
-    state: tauri::State<'_, AppState>,
-    enabled: bool,
-    password: Option<String>,
-) -> Result<UnattendedStatus, String> {
-    let mut state = state.lock();
+async fn set_unattended_access(app: AppHandle, enabled: bool, password: Option<String>) -> Result<UnattendedStatus, String> {
     // A blank field keeps the stored password (the UI says "enter a new
     // password to replace it"); disabling is how access is turned off.
     let password = password.filter(|value| !value.is_empty());
     if let Some(password) = &password {
         validate_unattended_password(password)?;
     }
+    let next = app.state::<AppState>().lock().config.config.with(|next| next.unattended_enabled = enabled);
+    windows_service::push(&app, next, windows_service::NewSecrets { password: password.clone(), ..Default::default() }).await?;
+    let state = app.state::<AppState>();
+    let mut state = state.lock();
     unattended::set_access(&unattended::Keyring, &mut state.config.config, enabled, password.as_deref())?;
     state.config.save().map_err(|error| error.to_string())?;
     Ok(unattended_status(&state.config.config))
@@ -857,15 +971,20 @@ fn set_allow_virtual_displays(state: tauri::State<'_, AppState>, enabled: bool) 
     state.lock().config.set_allow_virtual_displays(enabled).map_err(|error| error.to_string())
 }
 
+/// Mute or unmute host audio. Also tells the host, so a muted viewer is not
+/// sent audio at all; frames that still arrive are dropped here.
 #[tauri::command]
-fn set_audio_muted(state: tauri::State<'_, AppState>, muted: bool) {
+async fn set_audio_muted(state: tauri::State<'_, AppState>, muted: bool) -> Result<(), String> {
     state.lock().audio_muted.store(muted, Ordering::Relaxed);
+    // Not in a session yet: the UI repeats the mute once one is live.
+    let _ = viewer::send_control(&state, Control::SetAudio { on: !muted }).await;
+    Ok(())
 }
 
 /// The current host-enforced viewer permissions.
 #[tauri::command]
 fn get_viewer_permissions(state: tauri::State<'_, AppState>) -> ViewerPermissionsEvent {
-    state.lock().viewer_permissions.snapshot()
+    state.lock().permissions_event()
 }
 
 /// Flip one host-enforced viewer permission. Takes effect live on the running
@@ -878,19 +997,16 @@ fn set_viewer_permission(
     capability: String,
     allowed: bool,
 ) -> Result<(), String> {
-    let snapshot = {
-        let state = state.lock();
-        let flag = state
-            .viewer_permissions
-            .flag(&capability)
-            .ok_or_else(|| format!("unknown capability: {capability}"))?;
-        flag.store(allowed, Ordering::Relaxed);
-        state.viewer_permissions.snapshot()
-    };
+    let snapshot = state.lock().set_permission(&capability, allowed)?;
     emit(&app, "viewer_permissions", snapshot);
     let change = format!("{capability} {}", if allowed { "allowed" } else { "blocked" });
-    let peer = state.lock().hosted_peer.clone();
-    write_audit(&app, &AuditEvent::new(audit_kind::PERMISSION_CHANGED, peer).with_detail(change.clone()));
+    let mut event = AuditEvent::new(audit_kind::PERMISSION_CHANGED, None).with_detail(change.clone());
+    {
+        let state = state.lock();
+        event.peer_id = state.hosted_peer.clone();
+        event.verified = event.peer_id.is_some().then_some(state.hosted_verified).flatten();
+    }
+    write_audit(&app, &event);
     emit_activity(&app, "permission", change);
     Ok(())
 }
@@ -958,30 +1074,108 @@ fn set_session_menu(app: tauri::AppHandle, active: bool, clipboard_sync: bool, r
     menu::set_session(&app, active, clipboard_sync, recording);
 }
 
+/// One place, so the web assets are only in the program once.
+fn context() -> tauri::Context<tauri::Wry> { tauri::generate_context!() }
+
+/// What the app and the sign-in service's host both keep.
+fn shared_state(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wry> {
+    builder
+        .manage(Recordings::default())
+        .manage(VideoSink::default())
+        .manage(AuxVideoSinks::default())
+        .manage(unattended::PendingTotp::default())
+        .manage(company::audit_queue::AuditQueue::default())
+        .manage(std::sync::Arc::new(tunnel::TunnelManager::default()))
+}
+
+/// Load the rest of what is saved in `dir` next to `config`, and keep a
+/// company's device in sync.
+fn open_state(app: &AppHandle, dir: PathBuf, mut config: ConfigStore) -> io::Result<()> {
+    let contacts = ContactStore::load(&dir)?;
+    let company = company::CompanyStore::load(&dir, config.config.company.as_ref());
+    let in_company = company.joined();
+    if company.marker() != config.config.company {
+        let _ = config.set_company(company.marker());
+    }
+    app.manage(AppState(Mutex::new(RuntimeState::new(config, contacts, company))));
+    if in_company {
+        app.state::<company::audit_queue::AuditQueue>().open(&dir);
+    }
+    app.manage(DataDir(dir));
+    if in_company { company::sync::start(app); }
+    Ok(())
+}
+
+/// The sign-in service's host: no window, no tray, no updater and nothing
+/// else for a user, only hosting with the service's own settings. Ends with
+/// an error the service can see if those can't be used.
+#[cfg(windows)]
+fn run_service_host() {
+    windows_service::watch_service();
+    let settings = windows_service::open_service_folder().and_then(|dir| {
+        let config = windows_service::load_service_config(&dir)?;
+        Ok((dir, config))
+    });
+    let Ok((dir, config)) = settings else { std::process::exit(2) };
+    windows_service::use_service_for_secure_attention();
+    std::env::set_var("OPENDESK_SERVICE_HOST", "1");
+    let mut context = context();
+    context.config_mut().app.windows.clear();
+    let start_log = dir.clone();
+    let logs = tauri_plugin_log::Target::new(tauri_plugin_log::TargetKind::Folder { path: dir.join("logs"), file_name: Some("service".into()) });
+    let app = shared_state(tauri::Builder::default())
+        .plugin(tauri_plugin_log::Builder::new()
+            .clear_targets()
+            .target(logs)
+            .level(log::LevelFilter::Info)
+            .level_for("webrtc_ice", log::LevelFilter::Warn)
+            .level_for("webrtc_util", log::LevelFilter::Warn)
+            .max_file_size(5 * 1024 * 1024)
+            .rotation_strategy(tauri_plugin_log::RotationStrategy::KeepOne)
+            .build())
+        .setup(move |app| {
+            open_state(app.handle(), dir, config)?;
+            Ok(host::start_hosting(app.state(), app.handle().clone())?)
+        })
+        .build(context);
+    let app = match app {
+        Ok(app) => app,
+        Err(error) => {
+            windows_service::setup::note_start(&start_log, &format!("the host can't start: {error}"));
+            std::process::exit(3)
+        }
+    };
+    app.run(|_, event| match event {
+        // There is no window to keep it open.
+        tauri::RunEvent::ExitRequested { api, code: None, .. } => api.prevent_exit(),
+        tauri::RunEvent::Exit => host_core::vdisplay::remove_owned(),
+        _ => {}
+    });
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    #[cfg(windows)]
-    if windows_service::is_service_host_process() {
-        std::env::set_var("OPENDESK_SERVICE_HOST", "1");
-        if let Some(data_dir) = windows_service::data_dir() {
-            std::env::set_var("OPENDESK_DATA_DIR", data_dir);
-        }
-    }
-    // The elevated copy that installs the virtual display driver (Windows)
-    // does only that, before anything else starts.
-    if let Some(code) = vdriver::run_helper(&std::env::args_os().skip(1).collect::<Vec<_>>()) {
+    // The elevated copies that set up the virtual display driver or the
+    // sign-in service (Windows) do only that, before anything else starts.
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if let Some(code) = vdriver::run_helper(&args).or_else(|| windows_service::run_helper(&args)) {
         std::process::exit(code);
     }
+    #[cfg(windows)]
+    if windows_service::is_service_host() {
+        run_service_host();
+        return;
+    }
     let background = startup::launched_in_background(std::env::args_os().skip(1));
-    let app = tauri::Builder::default()
+    let app = shared_state(tauri::Builder::default())
         // Must be registered first. A second launch would register the same
         // device ID and fight the running host, so it just brings the
         // existing window forward and exits.
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             // Windows/Linux deliver a deep link to the running app as an argv
             // entry; macOS uses the on_open_url handler instead.
-            match deeplink::id_from_args(args.iter().map(String::as_str)) {
-                Some(id) => deeplink::deliver(app, id),
+            match deeplink::invite_from_args(args.iter().map(String::as_str)) {
+                Some(invite) => deeplink::deliver(app, invite),
                 None => startup::show_main_window(app),
             }
         }))
@@ -1007,11 +1201,6 @@ pub fn run() {
                 .rotation_strategy(tauri_plugin_log::RotationStrategy::KeepOne)
                 .build(),
         )
-        .manage(Recordings::default())
-        .manage(VideoSink::default())
-        .manage(AuxVideoSinks::default())
-        .manage(unattended::PendingTotp::default())
-        .manage(std::sync::Arc::new(tunnel::TunnelManager::default()))
         .manage(deeplink::PendingDeepLink::default())
         .setup(move |app| {
             let app_data_dir = app
@@ -1022,44 +1211,13 @@ pub fn run() {
             // host+viewer testing on one machine (see docs/TESTING.md).
             #[cfg(debug_assertions)]
             let app_data_dir = std::env::var_os("OPENDESK_DATA_DIR").map(PathBuf::from).unwrap_or(app_data_dir);
-            let config = ConfigStore::load(&app_data_dir)?;
-            let contacts = ContactStore::load(&app_data_dir)?;
-            let clipboard_sync = config.config.clipboard_sync;
-            app.manage(AppState(Mutex::new(RuntimeState {
-                config,
-                contacts,
-                password: None,
-                host_thread: None,
-                host_starting: None,
-                viewer_task: None,
-                viewer_stop: None,
-                viewer_input: None,
-                pending_request: None,
-                pending_file_requests: HashMap::new(),
-                file_outgoing: None,
-                file_sealer: None,
-                control_sender: None,
-                control_sealer: None,
-                file_router: None,
-                upload_dir: Arc::new(Mutex::new(None)),
-                clipboard_enabled: Arc::new(AtomicBool::new(clipboard_sync)),
-                audio_muted: Arc::new(AtomicBool::new(false)),
-                clipboard_thread: None,
-                identity_conflicts: Vec::new(),
-                viewer_permissions: ViewerPermissions::new(),
-                disconnect_viewer: None,
-                hosted_peer: None,
-            })));
+            // Earlier versions handed secrets to the sign-in service here.
             #[cfg(windows)]
-            if windows_service::is_service_host_process() {
-                if let Err(error) = host::start_hosting(app.state(), app.handle().clone()) {
-                    log::error!("could not start the service host: {error}");
-                }
-            } else {
-                startup::start(app.handle(), background);
-            }
-            #[cfg(not(windows))]
+            let _ = fs::remove_file(app_data_dir.join("service-secrets.json"));
+            let config = ConfigStore::load(&app_data_dir)?;
+            open_state(app.handle(), app_data_dir, config)?;
             startup::start(app.handle(), background);
+            windows_service::watch(app.handle().clone());
             #[cfg(target_os = "macos")]
             if let Err(error) = menu::install(app.handle()) {
                 log::error!("could not install the application menu: {error}");
@@ -1070,8 +1228,8 @@ pub fn run() {
                 let handle = app.handle().clone();
                 app.deep_link().on_open_url(move |event| {
                     for url in event.urls() {
-                        if let Some(id) = deeplink::extract_invite_id(url.as_str()) {
-                            deeplink::deliver(&handle, id);
+                        if let Some(invite) = deeplink::parse_invite(url.as_str()) {
+                            deeplink::deliver(&handle, invite);
                         }
                     }
                 });
@@ -1118,9 +1276,9 @@ pub fn run() {
             set_relay,
             get_unattended_status,
             get_audit_events,
-            windows_service_status,
-            install_windows_service,
-            uninstall_windows_service,
+            windows_service::windows_service_status,
+            windows_service::install_windows_service,
+            windows_service::uninstall_windows_service,
             set_unattended_access,
             set_unattended_2fa,
             confirm_unattended_2fa,
@@ -1147,6 +1305,7 @@ pub fn run() {
             set_max_bitrate,
             set_decoder_codecs,
             set_text_readability,
+            set_cursor_support,
             start_forward,
             stop_forward,
             list_forwards,
@@ -1191,9 +1350,14 @@ pub fn run() {
             startup::quit_app,
             reset_identity,
             get_identity_conflicts,
-            set_session_menu
+            set_session_menu,
+            company::sync::get_company_status,
+            company::sync::suggested_device_name,
+            company::sync::join_company,
+            company::sync::leave_company,
+            company::sync::sync_company_now
         ])
-        .build(tauri::generate_context!())
+        .build(context())
         .expect("error while building tauri application");
     app.run(|_app, event| {
         // Windows keeps virtual displays after their process is gone, so
@@ -1229,10 +1393,6 @@ mod tests {
         }
         let off = perms.snapshot();
         assert_eq!((off.control, off.files, off.clipboard, off.audio), (false, false, false, false));
-        // Reset puts every capability back on for a new session.
-        perms.reset();
-        let on = perms.snapshot();
-        assert!(on.control && on.files && on.clipboard && on.audio);
     }
 
     #[test]
@@ -1288,6 +1448,12 @@ mod tests {
         let (sender, mut receiver) = mpsc::channel(1);
         enqueue_input(Some(sender), vec![1, 2, 3]).unwrap();
         assert_eq!(receiver.try_recv().unwrap(), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn send_input_takes_only_raw_bodies() {
+        assert_eq!(raw_input(&tauri::ipc::InvokeBody::Raw(vec![1, 2, 255])), Ok(vec![1, 2, 255]));
+        assert!(raw_input(&tauri::ipc::InvokeBody::Json(serde_json::json!({ "bytes": [1] }))).is_err());
     }
 
     #[test]
@@ -1461,31 +1627,11 @@ mod tests {
             "opendesk-viewer-lock-test-{}",
             std::process::id()
         ));
-        let app_state = AppState(Mutex::new(RuntimeState {
-            config: ConfigStore::load(&directory).unwrap(),
-            contacts: ContactStore::load(&directory).unwrap(),
-            password: None,
-            host_thread: None,
-            host_starting: None,
-            viewer_task: None,
-            viewer_stop: None,
-            viewer_input: None,
-            pending_request: None,
-            pending_file_requests: HashMap::new(),
-            file_outgoing: None,
-            file_sealer: None,
-            control_sender: None,
-            control_sealer: None,
-            file_router: None,
-                upload_dir: Arc::new(Mutex::new(None)),
-            clipboard_enabled: Arc::new(AtomicBool::new(true)),
-            audio_muted: Arc::new(AtomicBool::new(false)),
-            clipboard_thread: None,
-            identity_conflicts: Vec::new(),
-            viewer_permissions: ViewerPermissions::new(),
-            disconnect_viewer: None,
-            hosted_peer: None,
-        }));
+        let app_state = AppState(Mutex::new(RuntimeState::new(
+            ConfigStore::load(&directory).unwrap(),
+            ContactStore::load(&directory).unwrap(),
+            company::CompanyStore::load(&directory, None),
+        )));
 
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _guard = app_state.lock();

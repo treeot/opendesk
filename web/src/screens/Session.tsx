@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type DragEvent, type ReactNode } from "react";
 import { makeDecoder } from "../../../viewer/src/lib/decode";
 import { makeAudioPlayer } from "../lib/audio";
+import { contentKey, fitPng } from "../lib/clipimage";
 import { attachInput, encodeInputEvent } from "../../../viewer/src/lib/input";
 import { attachGamepads, type GamepadState } from "../../../viewer/src/lib/gamepad";
 import { createPointerLock, RELEASE_HINT, type PointerLockControl } from "../../../viewer/src/lib/pointerLock";
@@ -48,6 +49,8 @@ export interface SessionControls {
   secureAttention(): void;
   setMaxBitrate(bps: number): void;
   setTextReadability(enabled: boolean): void;
+  /** Tell the host whether sound plays here; off stops its audio. */
+  setAudio(on: boolean): void;
 }
 
 export interface SessionProps {
@@ -270,36 +273,52 @@ export default function Session({ remoteId, status, monitors, controls, roundTri
       return;
     }
     const clip = navigator.clipboard;
+    const canImages = !!clip?.read && typeof ClipboardItem !== "undefined";
     let last = "";
+    // Key of the image last sent or received, so focusing the page doesn't
+    // resend it and a received image isn't bounced back.
+    let lastImage = "";
+    const readImage = async () => {
+      const item = (await clip.read()).find((entry) => entry.types.includes("image/png"));
+      return item ? item.getType("image/png") : null;
+    };
     controls.setClipboardSink((content) => {
       if (content.type === "text") {
         last = content.text;
         void clip?.writeText?.(content.text).catch(() => {});
       } else if (clip?.write && typeof ClipboardItem !== "undefined") {
-        void clip.write([new ClipboardItem({ "image/png": new Blob([content.png.slice().buffer as ArrayBuffer], { type: "image/png" }) })]).catch(() => {});
+        last = "";
+        lastImage = contentKey(content.png);
+        void clip.write([new ClipboardItem({ "image/png": new Blob([content.png.slice().buffer as ArrayBuffer], { type: "image/png" }) })])
+          // Browsers may re-encode the image; remember what reads back.
+          .then(async () => {
+            const back = canImages ? await readImage() : null;
+            if (back) lastImage = contentKey(new Uint8Array(await back.arrayBuffer()));
+          })
+          .catch(() => {});
       }
     });
     const pull = () => {
-      void clip?.readText?.().then((text) => {
-        if (text && text !== last && text.length <= 1_000_000) {
-          last = text;
-          controls.sendClipboard(text);
-        }
-      }).catch(() => {});
-      if (clip?.read && typeof ClipboardItem !== "undefined") {
-        void clip.read().then(async (items) => {
-          const item = items.find((entry) => entry.types.includes("image/png"));
-          if (!item) return;
-          const blob = await item.getType("image/png");
-          if (blob.size > 5_000_000) return;
-          const png = new Uint8Array(await blob.arrayBuffer());
-          const bitmap = await createImageBitmap(blob);
-          if (bitmap.width && bitmap.height) {
-            controls.sendClipboardImage(bitmap.width, bitmap.height, png);
-            bitmap.close();
+      void (async () => {
+        const text = await clip?.readText?.().catch(() => "");
+        // Text wins when there is any: it is what was most likely meant.
+        if (text) {
+          if (text !== last && text.length <= 1_000_000) {
+            last = text;
+            controls.sendClipboard(text);
           }
-        }).catch(() => {});
-      }
+          return;
+        }
+        if (!canImages) return;
+        const blob = await readImage();
+        if (!blob) return;
+        const key = contentKey(new Uint8Array(await blob.arrayBuffer()));
+        if (key === lastImage) return;
+        lastImage = key;
+        last = "";
+        const image = await fitPng(blob);
+        if (image) controls.sendClipboardImage(image.width, image.height, image.png);
+      })().catch(() => {});
     };
     window.addEventListener("focus", pull);
     pull();
@@ -308,6 +327,12 @@ export default function Session({ remoteId, status, monitors, controls, roundTri
       window.removeEventListener("focus", pull);
     };
   }, [clipboardOn, controls]);
+
+  // The host sends audio until told otherwise, and forgets on a reconnect,
+  // so say whether sound is on whenever the stream (re)starts or it changes.
+  useEffect(() => {
+    if (status === "streaming") controls.setAudio(soundOn);
+  }, [status, soundOn, controls]);
 
   // Sound is off by default. Toggling it on happens inside a click (a user
   // gesture), so the AudioContext is allowed to start. If WebCodecs audio is

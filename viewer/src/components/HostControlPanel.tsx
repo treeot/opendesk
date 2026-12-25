@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import * as api from "../lib/api";
 import { friendlyError, useNotify } from "../lib/notify";
+import { ManagedNote } from "./Company";
 
 /** How many activity lines to keep for the current session. */
 const MAX_ACTIVITY = 50;
@@ -75,10 +76,11 @@ export default function HostControlPanel({ remoteId, onDisconnect, chatOpen, onC
         <legend className="eyebrow">ALLOWED ACTIONS</legend>
         {CAPABILITIES.map(({ key, label, hint }) => (
           <label className="toggle-label" key={key} title={hint}>
-            <input type="checkbox" checked={permissions[key]} onChange={(event) => toggle(key, event.target.checked)} />
+            <input type="checkbox" checked={permissions[key]} disabled={permissions.locked?.includes(key) ?? false} onChange={(event) => toggle(key, event.target.checked)} />
             <span>{label}</span>
           </label>
         ))}
+        {permissions.managed_by && <ManagedNote org={permissions.managed_by} />}
       </fieldset>
       <div className="host-panel__actions">
         <button className="ghost-button" type="button" onClick={onChatToggle} aria-pressed={chatOpen}>

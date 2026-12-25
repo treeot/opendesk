@@ -1,7 +1,9 @@
+use crate::private::{LastAnswer, Meter, PeerId};
 use crate::ratemap::RateMap;
 use axum::extract::ws::CloseFrame;
 use dashmap::{mapref::entry::Entry, DashMap};
 use protocol::control::IceServer;
+use protocol::pass::Uuid;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::net::IpAddr;
@@ -15,8 +17,19 @@ use tokio::sync::{mpsc::Sender, watch, Semaphore};
 /// Most bytes queued toward one peer before the sender is backpressured. Bounds
 /// per-session memory regardless of how large or how many frames are in flight,
 /// unlike a frame-count channel where one slow receiver can pin frame_cap x
-/// depth. Any single frame fits, since the forwarded-frame cap is below this.
-pub(crate) const MAX_QUEUED_BYTES: usize = 16 * 1024 * 1024;
+/// depth. Kept small so a slow receiver pushes back on the host within a frame
+/// or two instead of collecting seconds of stale video here. A frame larger
+/// than this (a big keyframe) waits for the whole budget and then goes alone.
+pub(crate) const MAX_QUEUED_BYTES: usize = 1024 * 1024;
+
+/// Closes a peer's byte budget when dropped. Held by the peer's writer task,
+/// so once the writer ends (or is aborted) senders waiting for budget fail at
+/// once instead of waiting for permits nobody will return.
+pub(crate) struct CloseBudgetOnDrop(pub(crate) Arc<Semaphore>);
+
+impl Drop for CloseBudgetOnDrop {
+    fn drop(&mut self) { self.0.close(); }
+}
 
 /// A sender toward one peer, backpressured by queued bytes (not frame count).
 /// Sending acquires byte permits that the peer's writer releases as it drains,
@@ -70,6 +83,31 @@ pub type CloseOutbound = watch::Sender<Option<CloseFrame>>;
 /// viewer's own sender, so the host can start forwarding its traffic there.
 pub type PeerNotify = oneshot::Sender<PairedViewer>;
 
+/// What the registry keeps of a waiting host: its sender, its close signal,
+/// and where to announce the viewer.
+pub type Parked = (Outbound, CloseOutbound, PeerNotify);
+
+/// On a private relay, the device a pass was issued to. While the claim
+/// stands, no other device can take over its ID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Claim {
+    pub org: Uuid,
+    pub dev: Uuid,
+    /// The ID the pass is for. Not stored: it is the binding's own.
+    #[serde(skip)]
+    pub id: PeerId,
+    /// When the pass was issued, unix seconds. Files written before this was
+    /// kept count as issued long ago.
+    #[serde(default)]
+    pub iat: u64,
+    /// When the pass expires, unix seconds.
+    pub exp: u64,
+}
+
+impl Claim {
+    fn same_device(&self, other: &Claim) -> bool { self.org == other.org && self.dev == other.dev }
+}
+
 pub struct PairedViewer {
     pub tx: Outbound,
     pub close_tx: CloseOutbound,
@@ -77,6 +115,8 @@ pub struct PairedViewer {
     /// The session's TURN servers (often none), sent once the viewer's task
     /// has queued the host's `paired`. Dropped if that task gave up.
     pub ice_rx: oneshot::Receiver<Vec<IceServer>>,
+    /// On a private relay, where to count the bytes this host sends.
+    pub meter: Option<Meter>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -147,6 +187,9 @@ pub struct Registry {
     /// Serializes saves: the periodic save and the one at shutdown share a
     /// temp file, and two writers at once could leave it garbled.
     save_lock: Arc<std::sync::Mutex<()>>,
+    /// The console's last answer, kept in the state file with the bindings.
+    /// Always `None` on a public relay.
+    answer: Arc<std::sync::Mutex<Option<LastAnswer>>>,
     config: Arc<RegistryConfig>,
 }
 
@@ -154,12 +197,17 @@ struct RegistrationState {
     /// SHA-256 of the host token; the raw token is never stored.
     token_hash: [u8; 32],
     owner_until: Instant,
-    parked: Option<(Outbound, CloseOutbound, PeerNotify)>,
+    parked: Option<Parked>,
     active: Option<Outbound>,
     takeovers: Takeovers,
     /// Whether a viewer has ever paired with this id. Until then it holds only
     /// the short unpaired lease, so squatting an id costs that, not the full one.
     ever_paired: bool,
+    /// The device behind the last registration, on a private relay.
+    claim: Option<Claim>,
+    /// The last measured round trip to the host, on a private relay. Kept
+    /// when the host renews its registration.
+    round_trip: Option<Duration>,
 }
 
 /// Counts same-token registrations that replaced a live parked one. A host
@@ -186,8 +234,19 @@ impl RegistrationState {
     fn online(&self) -> bool { self.parked.is_some() || self.active.is_some() }
 }
 
-#[derive(Serialize, Deserialize)]
-struct StateFile { version: u32, bindings: Vec<StoredBinding> }
+#[derive(Serialize)]
+struct StateFile<'a> {
+    version: u32,
+    bindings: Vec<StoredBinding>,
+    /// Only written by a private relay.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    console: Option<&'a LastAnswer>,
+}
+
+/// [`StateFile`] as read back. The console's answer is parsed separately, so
+/// that a bad one costs nobody their ID.
+#[derive(Deserialize)]
+struct SavedState { version: u32, bindings: Vec<StoredBinding>, #[serde(default)] console: Option<serde_json::Value> }
 
 #[derive(Serialize, Deserialize)]
 struct StoredBinding {
@@ -197,6 +256,9 @@ struct StoredBinding {
     /// Files written before this field existed held only paired ids.
     #[serde(default = "stored_paired_default")]
     paired: bool,
+    /// Only written by a private relay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    claim: Option<Claim>,
 }
 
 fn stored_paired_default() -> bool { true }
@@ -214,11 +276,22 @@ impl Registry {
             new_id_limits: Arc::new(RateMap::new(config.new_id_burst, config.new_id_refill, config.max_rate_entries)),
             dirty: Arc::new(AtomicBool::new(false)),
             save_lock: Arc::new(std::sync::Mutex::new(())),
+            answer: Arc::default(),
             config: Arc::new(config),
         }
     }
 
+    #[cfg(test)]
     pub fn register(&self, peer_id: String, token: [u8; 32], source: IpAddr, tx: Outbound, close_tx: CloseOutbound, notify: PeerNotify) -> Registration {
+        self.register_claimed(peer_id, token, source, (tx, close_tx, notify), None, |_, _| true)
+    }
+
+    /// Binds `peer_id` to `token` and parks the host. The first token to
+    /// claim an ID keeps it until its lease runs out. On a private relay
+    /// `claim` names the device too, and an ID claimed by a different device
+    /// is refused even with the right token, unless `released(claim, online)`
+    /// says that device has lost it.
+    pub fn register_claimed(&self, peer_id: String, token: [u8; 32], source: IpAddr, parked: Parked, claim: Option<Claim>, released: impl FnOnce(&Claim, bool) -> bool) -> Registration {
         let now = Instant::now();
         let token_hash = hash_token(&token);
         // A new id on a full table makes room first. That has to happen
@@ -234,11 +307,12 @@ impl Registry {
         // A fresh registration holds only the short unpaired lease; it extends
         // to the full lease once a viewer pairs (see `take`) or if this re-registers
         // an id that already paired.
-        let mut state = RegistrationState { token_hash, owner_until: now + self.config.unpaired_lease, parked: Some((tx, close_tx, notify)), active: None, takeovers: Takeovers::default(), ever_paired: false };
+        let mut state = RegistrationState { token_hash, owner_until: now + self.config.unpaired_lease, parked: Some(parked), active: None, takeovers: Takeovers::default(), ever_paired: false, claim, round_trip: None };
         let result = match self.hosts.entry(peer_id) {
             Entry::Occupied(mut existing) => {
                 let same_owner = constant_time_eq(&existing.get().token_hash, &token_hash);
-                if !same_owner && existing.get().owner_until > now {
+                let other_device = claim.is_some_and(|claim| existing.get().claim.is_some_and(|held| !held.same_device(&claim) && !released(&held, existing.get().online())));
+                if other_device || (!same_owner && existing.get().owner_until > now) {
                     Registration::IdTaken
                 } else if !same_owner && !self.new_id_limits.allow(rate_key(source)) {
                     Registration::RateLimited
@@ -250,6 +324,7 @@ impl Registry {
                 } else {
                     if same_owner {
                         state.takeovers = existing.get().takeovers;
+                        state.round_trip = existing.get().round_trip;
                         // Keep the full lease for an id that already paired.
                         state.ever_paired = existing.get().ever_paired;
                         if state.ever_paired { state.owner_until = now + self.config.lease; }
@@ -274,17 +349,22 @@ impl Registry {
         result
     }
 
-    pub fn take(&self, peer_id: &str) -> Option<(Outbound, CloseOutbound, PeerNotify)> {
-        self.hosts.get_mut(peer_id).and_then(|mut entry| {
-            let parked = entry.parked.take();
-            if let Some((tx, _, _)) = parked.as_ref() {
-                entry.active = Some(tx.clone());
-                // A successful pairing earns the full lease from here on.
-                entry.ever_paired = true;
-                entry.owner_until = Instant::now() + self.config.lease;
-            }
-            parked
-        })
+    pub fn take(&self, peer_id: &str) -> Option<Parked> {
+        self.take_if(peer_id, |_| Ok::<_, ()>(())).ok().flatten().map(|(parked, ())| parked)
+    }
+
+    /// Takes a waiting host if `admit`, given its claim, allows it. A host
+    /// that is refused stays exactly as it was. `Ok(None)` means none is waiting.
+    pub fn take_if<T, E>(&self, peer_id: &str, admit: impl FnOnce(Option<&Claim>) -> Result<T, E>) -> Result<Option<(Parked, T)>, E> {
+        let Some(mut entry) = self.hosts.get_mut(peer_id) else { return Ok(None) };
+        if entry.parked.is_none() { return Ok(None); }
+        let admitted = admit(entry.claim.as_ref())?;
+        let Some(parked) = entry.parked.take() else { return Ok(None) };
+        entry.active = Some(parked.0.clone());
+        // A successful pairing earns the full lease from here on.
+        entry.ever_paired = true;
+        entry.owner_until = Instant::now() + self.config.lease;
+        Ok(Some((parked, admitted)))
     }
 
     pub fn unregister(&self, peer_id: &str, tx: &Outbound) {
@@ -306,9 +386,14 @@ impl Registry {
         // Per (source /64, target) so one network cannot spend many targets'
         // buckets, and a global per-target bucket so many networks cannot gang
         // up to deny one host. Both must allow the attempt.
-        self.connect_limits.allow((rate_key(source), target.to_owned()))
-            && self.target_connect_limits.allow(target.to_owned())
+        self.allow_connect_from(source, target) && self.allow_connect_to(target.to_owned())
     }
+
+    /// The per-source half of [`Registry::allow_connect`].
+    pub fn allow_connect_from(&self, source: IpAddr, target: &str) -> bool { self.connect_limits.allow((rate_key(source), target.to_owned())) }
+
+    /// The per-target half of [`Registry::allow_connect`].
+    pub fn allow_connect_to(&self, target: String) -> bool { self.target_connect_limits.allow(target) }
 
     pub fn binding_count(&self) -> usize { self.bindings.load(Ordering::Relaxed) }
 
@@ -316,6 +401,24 @@ impl Registry {
     /// A lease kept for an offline host does not count as online.
     pub fn is_online(&self, id: &str) -> bool {
         self.hosts.get(id).is_some_and(|state| state.online())
+    }
+
+    /// Whether a host for `id` is connected and its claim passes `visible`.
+    pub fn is_online_for(&self, id: &str, visible: impl FnOnce(&Claim) -> bool) -> bool {
+        self.hosts.get(id).is_some_and(|state| state.online() && state.claim.as_ref().is_some_and(visible))
+    }
+
+    /// Notes how far away the host waiting on `tx` is.
+    pub fn set_round_trip(&self, id: &str, tx: &Outbound, round_trip: Duration) {
+        if let Some(mut state) = self.hosts.get_mut(id) {
+            if state.parked.as_ref().is_some_and(|(current, _, _)| current.same_channel(tx)) { state.round_trip = Some(round_trip); }
+        }
+    }
+
+    /// How far away the host for `id` is, if it is waiting for a viewer and
+    /// has been measured.
+    pub fn round_trip(&self, id: &str) -> Option<Duration> {
+        self.hosts.get(id).filter(|state| state.parked.is_some())?.round_trip
     }
 
     /// Drops offline bindings whose lease has expired and rate buckets that
@@ -364,6 +467,25 @@ impl Registry {
 
     pub fn state_file(&self) -> Option<&Path> { self.config.state_file.as_deref() }
 
+    fn answer(&self) -> std::sync::MutexGuard<'_, Option<LastAnswer>> { self.answer.lock().unwrap_or_else(std::sync::PoisonError::into_inner) }
+
+    /// Keeps only a loaded answer that `ours` accepts, and returns it.
+    pub(crate) fn restore_answer(&self, ours: impl FnOnce(&LastAnswer) -> bool) -> Option<LastAnswer> {
+        let mut answer = self.answer();
+        *answer = answer.take().filter(ours);
+        answer.clone()
+    }
+
+    /// Replaces the answer to store. Returns whether it has to be saved.
+    pub(crate) fn keep_answer(&self, latest: LastAnswer) -> bool {
+        if self.state_file().is_none() { return false; }
+        let mut answer = self.answer();
+        if answer.as_ref() == Some(&latest) { return false; }
+        *answer = Some(latest);
+        self.dirty.store(true, Ordering::Relaxed);
+        true
+    }
+
     /// Writes the bindings to the state file if they changed since the last
     /// save. No-op without a state file.
     pub fn persist_if_dirty(&self) -> std::io::Result<bool> {
@@ -381,9 +503,9 @@ impl Registry {
         let bindings = self.hosts.iter().filter_map(|entry| {
             let lease = if entry.ever_paired { self.config.lease } else { self.config.unpaired_lease };
             let expires_unix = if entry.online() { now_unix + lease.as_secs() } else { now_unix + entry.owner_until.checked_duration_since(now)?.as_secs() };
-            Some(StoredBinding { id: entry.key().clone(), token_sha256: hex(&entry.token_hash), expires_unix, paired: entry.ever_paired })
+            Some(StoredBinding { id: entry.key().clone(), token_sha256: hex(&entry.token_hash), expires_unix, paired: entry.ever_paired, claim: entry.claim })
         }).collect();
-        let json = serde_json::to_vec(&StateFile { version: 1, bindings }).map_err(std::io::Error::other)?;
+        let json = serde_json::to_vec(&StateFile { version: 1, bindings, console: self.answer().as_ref() }).map_err(std::io::Error::other)?;
         write_atomic(path, &json)
     }
 
@@ -395,19 +517,21 @@ impl Registry {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
             Err(error) => return Err(error),
         };
-        let file: StateFile = serde_json::from_slice(&bytes).map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        let file: SavedState = serde_json::from_slice(&bytes).map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
         if file.version != 1 { return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "unsupported state file version")); }
+        *self.answer() = file.console.and_then(|answer| serde_json::from_value(answer).map_err(|_| log::warn!("ignoring the console's last answer in the state file: it can't be read")).ok());
         let now = Instant::now();
         let now_unix = unix_now();
         let mut loaded = 0;
         for binding in file.bindings {
             if self.bindings.load(Ordering::Relaxed) >= self.config.max_bindings { break; }
             let Some(token_hash) = crate::session::decode_token(&binding.token_sha256) else { continue };
-            if !crate::session::valid_peer_id(&binding.id) || binding.expires_unix <= now_unix { continue; }
+            let Ok(id) = binding.id.parse::<PeerId>() else { continue };
+            if binding.expires_unix <= now_unix { continue; }
             let lease = if binding.paired { self.config.lease } else { self.config.unpaired_lease };
             let remaining = Duration::from_secs(binding.expires_unix - now_unix).min(lease);
             if let Entry::Vacant(slot) = self.hosts.entry(binding.id) {
-                slot.insert(RegistrationState { token_hash, owner_until: now + remaining, parked: None, active: None, takeovers: Takeovers::default(), ever_paired: binding.paired });
+                slot.insert(RegistrationState { token_hash, owner_until: now + remaining, parked: None, active: None, takeovers: Takeovers::default(), ever_paired: binding.paired, claim: binding.claim.map(|claim| Claim { id, ..claim }), round_trip: None });
                 self.bindings.fetch_add(1, Ordering::Relaxed);
                 loaded += 1;
             }
@@ -465,12 +589,31 @@ pub(crate) fn constant_time_eq(left: &[u8; 32], right: &[u8; 32]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Outbound, Registration, Registry, RegistryConfig};
+    use super::{Claim, Outbound, Registration, Registry, RegistryConfig};
+    use crate::private::tests::uuid;
     use std::net::{IpAddr, Ipv4Addr};
     use std::time::{Duration, Instant};
     use tokio::sync::{mpsc, oneshot, watch};
 
     const SOURCE: IpAddr = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
+
+    #[tokio::test]
+    async fn a_gone_writer_fails_senders_waiting_for_budget() {
+        use std::sync::Arc;
+        use tokio::sync::Semaphore;
+        let (tx, _rx) = mpsc::channel(8);
+        let budget = Arc::new(Semaphore::new(super::MAX_QUEUED_BYTES));
+        let out = Outbound::new(tx, Arc::clone(&budget));
+        let guard = super::CloseBudgetOnDrop(Arc::clone(&budget));
+        // Fill the budget; nobody drains it.
+        out.send(vec![0; super::MAX_QUEUED_BYTES]).await.unwrap();
+        let blocked = tokio::spawn(async move { out.send(vec![1; 1024]).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!blocked.is_finished(), "waits while the writer lives");
+        drop(guard);
+        let result = tokio::time::timeout(Duration::from_secs(1), blocked).await.expect("fails at once").unwrap();
+        assert!(result.is_err());
+    }
 
     fn register_from(registry: &Registry, id: &str, token: [u8; 32], source: IpAddr) -> (Registration, Outbound) {
         let (tx, _rx) = mpsc::channel(1);
@@ -780,6 +923,74 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    fn claim(org: u8, dev: u8) -> Claim { Claim { org: uuid(org), dev: uuid(dev), id: "123456789".parse().unwrap(), iat: 5, exp: 1 } }
+
+    fn register_as(registry: &Registry, token: &str, claim: Option<Claim>, released: bool) -> (Registration, Outbound) {
+        let (tx, _rx) = mpsc::channel(1);
+        let out = Outbound::for_test(tx);
+        let parked = (out.clone(), watch::channel(None).0, oneshot::channel().0);
+        (registry.register_claimed("123456789".into(), token_from_byte(token), SOURCE, parked, claim, |_, _| released), out)
+    }
+
+    #[test]
+    fn a_claimed_id_needs_the_same_device_and_token() {
+        // Lapses at once, so that only the claim protects the live host.
+        let registry = with_lease(Duration::ZERO);
+        assert_eq!(register_as(&registry, "a", Some(claim(1, 2)), false).0, Registration::Accepted);
+        for other in [claim(1, 3), claim(4, 2)] {
+            for token in ["a", "b"] { assert_eq!(register_as(&registry, token, Some(other), false).0, Registration::IdTaken); }
+        }
+        let renewed = Claim { exp: 2, ..claim(1, 2) };
+        let (result, host) = register_as(&registry, "a", Some(renewed), false);
+        assert_eq!(result, Registration::Accepted);
+        assert_eq!(registry.hosts.get("123456789").unwrap().claim, Some(renewed));
+        assert!(host.same_channel(&registry.take("123456789").unwrap().0));
+    }
+
+    #[test]
+    fn a_released_claim_leaves_the_token_rule() {
+        let registry = Registry::default();
+        assert_eq!(register_as(&registry, "a", Some(claim(1, 2)), false).0, Registration::Accepted);
+        assert_eq!(register_as(&registry, "b", Some(claim(1, 2)), true).0, Registration::IdTaken);
+        assert_eq!(register_as(&registry, "b", Some(claim(1, 3)), true).0, Registration::IdTaken);
+        assert_eq!(register_as(&registry, "a", Some(claim(4, 3)), true).0, Registration::Accepted);
+        // Without a claim (public mode) only the token counts.
+        assert_eq!(register_as(&registry, "a", None, false).0, Registration::Accepted);
+    }
+
+    #[test]
+    fn a_refused_take_changes_nothing() {
+        let registry = Registry::default();
+        assert_eq!(register_as(&registry, "a", Some(claim(1, 2)), false).0, Registration::Accepted);
+        let before = registry.hosts.get("123456789").unwrap().owner_until;
+        assert_eq!(registry.take_if("123456789", |held| { assert_eq!(held, Some(&claim(1, 2))); Err::<(), _>("no") }).err(), Some("no"));
+        {
+            let entry = registry.hosts.get("123456789").unwrap();
+            assert!(entry.parked.is_some() && entry.active.is_none() && !entry.ever_paired && entry.owner_until == before);
+        }
+        assert!(matches!(registry.take_if("123456789", |_| Ok::<_, ()>(5)), Ok(Some((_, 5)))));
+        // Now in a session, so nobody is waiting and nobody is asked.
+        assert!(matches!(registry.take_if("123456789", |_| -> Result<(), ()> { panic!("asked") }), Ok(None)));
+    }
+
+    #[test]
+    fn claims_survive_a_restart_and_public_files_have_none() {
+        let dir = std::env::temp_dir().join(format!("relay-claims-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.json");
+        let config = RegistryConfig { state_file: Some(path.clone()), ..RegistryConfig::default() };
+        for held in [None, Some(claim(1, 2))] {
+            let registry = Registry::new(config.clone());
+            register_as(&registry, "a", held, false);
+            assert!(registry.persist_if_dirty().unwrap());
+            assert_eq!(std::fs::read_to_string(&path).unwrap().contains("claim"), held.is_some());
+            let restarted = Registry::new(config.clone());
+            assert_eq!(restarted.load(&path).unwrap(), 1);
+            assert_eq!(restarted.hosts.get("123456789").unwrap().claim, held);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn load_skips_expired_and_malformed_bindings() {
         let dir = std::env::temp_dir().join(format!("relay-load-{}", std::process::id()));
@@ -795,6 +1006,62 @@ mod tests {
         assert_eq!(registry.load(&path).unwrap(), 1);
         assert_eq!(registry.binding_count(), 1);
         assert_eq!(registry.load(&dir.join("missing.json")).unwrap(), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_stored_claim_without_an_issue_time_still_loads() {
+        let dir = std::env::temp_dir().join(format!("relay-old-claim-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.json");
+        std::fs::write(&path, format!(r#"{{"version":1,"bindings":[{{"id":"333333333","token_sha256":"{}","expires_unix":99999999999,"paired":true,"claim":{{"org":"{}","dev":"{}","exp":9}}}}]}}"#, "ab".repeat(32), uuid(1), uuid(2))).unwrap();
+        let registry = Registry::default();
+        assert_eq!(registry.load(&path).unwrap(), 1);
+        assert_eq!(registry.hosts.get("333333333").unwrap().claim, Some(Claim { org: uuid(1), dev: uuid(2), id: "333333333".parse().unwrap(), iat: 0, exp: 9 }));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_consoles_answer_shares_the_file_without_risking_the_ids() {
+        use crate::private::{tests::policy, LastAnswer};
+        let dir = std::env::temp_dir().join(format!("relay-answer-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.json");
+        let config = RegistryConfig { state_file: Some(path.clone()), ..RegistryConfig::default() };
+        let answer = |revoked: u8| LastAnswer::new(uuid(9), &hyper::Uri::from_static("https://c.example.com/x"), policy(serde_json::json!({ "revoked_devices": [uuid(revoked)], "blocked_orgs": [], "org_limits": {}, "stale_ids": [] })));
+        let registry = Registry::new(config.clone());
+        registration(&registry, "123456789", "a");
+        assert!(registry.persist_if_dirty().unwrap());
+        // Exactly the fields a public relay has always written.
+        let public: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(public.as_object().unwrap().keys().collect::<Vec<_>>(), ["bindings", "version"]);
+        assert_eq!(public["bindings"][0].as_object().unwrap().keys().collect::<Vec<_>>(), ["expires_unix", "id", "paired", "token_sha256"]);
+
+        assert!(registry.keep_answer(answer(1)) && !registry.keep_answer(answer(1)) && registry.keep_answer(answer(2)));
+        assert!(registry.persist_if_dirty().unwrap());
+        let restarted = Registry::new(config.clone());
+        assert_eq!(restarted.load(&path).unwrap(), 1);
+        assert_eq!(restarted.restore_answer(|_| true), Some(answer(2)));
+        // A save before the next sync keeps it.
+        registration(&restarted, "222222222", "b");
+        assert!(restarted.persist_if_dirty().unwrap());
+        let restarted = Registry::new(config.clone());
+        assert_eq!(restarted.load(&path).unwrap(), 2);
+        // Somebody else's is dropped, now and from the next save.
+        assert_eq!(restarted.restore_answer(|_| false), None);
+        assert_eq!(restarted.restore_answer(|_| true), None);
+
+        for corrupt in ["7", "{}", r#""x""#, "[]", r#"{"relay_id":"x"}"#] {
+            let mut file: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            file["console"] = serde_json::from_str(corrupt).unwrap();
+            std::fs::write(&path, file.to_string()).unwrap();
+            let registry = Registry::new(config.clone());
+            assert_eq!(registry.load(&path).unwrap(), 2, "{corrupt}");
+            assert_eq!(registry.restore_answer(|_| true), None);
+            assert_eq!(registration(&registry, "123456789", "squatter").0, Registration::IdTaken);
+        }
+        // Without a state file there is nothing to keep it for.
+        assert!(!Registry::default().keep_answer(answer(1)));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

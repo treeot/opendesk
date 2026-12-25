@@ -139,7 +139,7 @@ The privileged path needs a real Windows VM and an administrator account.
 1. Start with the setting off; confirm the normal host starts after sign-in.
 2. Save unattended access (including 2FA if it is part of the test), enable
    “Run OpenDesk at the Windows sign-in screen”, and approve the UAC prompt.
-3. Confirm Home reports “Hosted by the OpenDesk service” and that a second
+3. Confirm Home reports “Hosted by the sign-in service” and that a second
    normal host is not registered.
 4. Lock Windows, sign out, show a UAC prompt, and reboot. From another viewer,
    verify capture and keyboard/mouse input on each protected desktop.

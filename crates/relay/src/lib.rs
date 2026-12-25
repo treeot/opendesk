@@ -1,6 +1,9 @@
 mod client_ip;
 mod config;
+mod console;
+mod https;
 mod metrics;
+mod private;
 mod ratemap;
 mod registry;
 mod serve;
@@ -17,18 +20,21 @@ use client_ip::TrustedProxies;
 pub use config::{ConfigError, Settings};
 pub use serve::serve;
 use futures_util::{SinkExt, StreamExt};
+use console::Console;
 use metrics::Metrics;
+use private::{cut_off, Member, Meter, Private};
 use ratemap::RateMap;
 use registry::{CloseOutbound, Outbound, PairedViewer, Registry};
 use session::Bridge;
 use std::collections::HashMap;
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify};
 use turn::Turn;
 
 // Control frames after pairing (ICE candidates, auth, monitor selection) are
@@ -63,9 +69,9 @@ const DEFAULT_SWEEP_SECS: u64 = 60;
 /// Frames queued toward one peer before the other peer's reads pause. Kept small
 /// to bound both latency and the memory one pair can pin: at the forwarded-frame
 /// cap this is the worst-case queued bytes per direction, so a slow or stalled
-/// receiver cannot make the relay hold hundreds of MiB per session. A complete
-/// fix would budget by bytes rather than frame count.
-const PEER_QUEUE: usize = 8;
+/// receiver cannot make the relay hold hundreds of MiB per session. The byte
+/// budget (`registry::MAX_QUEUED_BYTES`) bounds it further.
+const PEER_QUEUE: usize = 3;
 /// Sent to every open socket when the relay stops, so clients reconnect
 /// (to another relay, or this one once it is back) instead of waiting out a
 /// timeout.
@@ -82,6 +88,8 @@ pub struct RelayState {
     shutdown: watch::Receiver<bool>,
     metrics: Arc<Metrics>,
     turn: Option<Arc<Turn>>,
+    /// Set in private mode.
+    private: Option<Arc<Private>>,
     _shutdown_keepalive: Option<watch::Sender<bool>>,
 }
 
@@ -184,7 +192,7 @@ impl TokenBucket {
 
 /// Handle to a running relay's shared state, for stats and persistence.
 #[derive(Clone)]
-pub struct RelayHandle { registry: Registry, limits: Arc<ConnectionLimits>, metrics: Arc<Metrics>, turn: Option<Arc<Turn>> }
+pub struct RelayHandle { registry: Registry, limits: Arc<ConnectionLimits>, metrics: Arc<Metrics>, turn: Option<Arc<Turn>>, console: Option<Arc<Console>> }
 
 impl RelayHandle {
     pub fn active_connections(&self) -> usize { self.limits.active() }
@@ -206,7 +214,15 @@ impl RelayHandle {
     pub fn persist(&self) -> std::io::Result<bool> { self.registry.persist_if_dirty() }
 
     /// Current counters in the Prometheus text format.
-    pub fn metrics_text(&self) -> String { self.metrics.render(self.limits.active(), self.registry.binding_count()) }
+    pub fn metrics_text(&self) -> String { self.metrics.render(self.limits.active(), self.registry.binding_count(), self.console.is_some()) }
+
+    /// Reports the last usage to the console of a private relay, taking at
+    /// most `timeout`. Call on shutdown, once connections have closed.
+    pub async fn final_sync(&self, timeout: Duration) {
+        let Some(console) = &self.console else { return };
+        let result = tokio::time::timeout(timeout, console.flush()).await.unwrap_or_else(|_| Err("timed out".into()));
+        if let Err(error) = result { log::warn!("event=console_sync_failed the last usage was not reported: {error}"); }
+    }
 }
 
 /// A router serving only `GET /metrics`, meant for its own listener
@@ -252,9 +268,22 @@ fn build(settings: &Settings, shutdown: watch::Receiver<bool>, keepalive: Option
     let metrics = Arc::new(Metrics::default());
     let turn = settings.turn.clone().map(|config| Arc::new(Turn::new(config, settings.registry.max_rate_entries, Arc::clone(&metrics))));
     if turn.is_some() { log::info!("offering Cloudflare TURN to paired peers"); }
-    let state = RelayState { registry: registry.clone(), limits: Arc::clone(&limits), config: settings.relay.clone(), proxies: Arc::new(settings.proxies.clone()), shutdown, metrics: Arc::clone(&metrics), turn: turn.clone(), _shutdown_keepalive: keepalive };
+    let private = settings.private.as_ref().map(|config| (config, Arc::new(Private::new(config))));
+    let answer = registry.restore_answer(|answer| settings.private.as_ref().is_some_and(|config| answer.is_for(config)));
+    if let (Some((_, private)), Some(answer)) = (&private, answer) {
+        private.apply(answer.into_state());
+        log::info!("starting from the console's last answer in the state file");
+    }
+    let console = private.as_ref().map(|(config, private)| Arc::new(Console::new(config, Arc::clone(private), registry.clone(), Arc::clone(&limits), Arc::clone(&metrics))));
+    let private = private.map(|(_, private)| private);
+    if private.is_some() { log::info!("private mode: serving only devices with a pass from the console"); }
+    let state = RelayState { registry: registry.clone(), limits: Arc::clone(&limits), config: settings.relay.clone(), proxies: Arc::new(settings.proxies.clone()), shutdown, metrics: Arc::clone(&metrics), turn: turn.clone(), private, _shutdown_keepalive: keepalive };
     spawn_maintenance(&state);
-    Ok((app_with_state(state), RelayHandle { registry, limits, metrics, turn }))
+    if let (Some(console), Ok(runtime)) = (&console, tokio::runtime::Handle::try_current()) {
+        let (console, shutdown) = (Arc::clone(console), state.shutdown.clone());
+        runtime.spawn(async move { console.run(shutdown).await });
+    }
+    Ok((app_with_state(state), RelayHandle { registry, limits, metrics, turn, console }))
 }
 
 /// Every `sweep_interval`: drop expired bindings and idle rate buckets, save
@@ -343,9 +372,17 @@ async fn handle(socket: WebSocket, state: RelayState, addr: IpAddr, guard: Optio
     // write; give up on it after the idle timeout rather than holding the
     // socket and its queued bytes indefinitely.
     let write_timeout = state.config.idle_timeout;
+    let ping = Arc::new(Notify::new());
+    let ping_asked = Arc::clone(&ping);
+    let budget_guard = registry::CloseBudgetOnDrop(Arc::clone(&budget));
     let writer = tokio::spawn(async move {
+        // Moved in so it drops with the task, even if aborted unpolled.
+        let _budget_guard = budget_guard;
         loop {
             tokio::select! {
+                () = ping_asked.notified() => {
+                    if !matches!(tokio::time::timeout(write_timeout, sink.send(Message::Ping(PROBE.into()))).await, Ok(Ok(()))) { break; }
+                }
                 Some(bytes) = my_rx.recv() => {
                     let cost = registry::Outbound::permits_for(bytes.len());
                     let sent = matches!(tokio::time::timeout(write_timeout, sink.send(Message::Binary(bytes.into()))).await, Ok(Ok(())));
@@ -391,13 +428,26 @@ async fn handle(socket: WebSocket, state: RelayState, addr: IpAddr, guard: Optio
     let mut _session = None;
     // Likewise. Dropping it revokes the session's TURN credentials.
     let mut _turn_lease = None;
-    let bridge = session::classify(&first, my_tx.clone(), close_tx.clone(), &state.registry, addr);
-    let (peer_tx, peer_close_tx, registered_peer) = match bridge {
-        Ok(Bridge::ViewerPaired { host_tx, host_close_tx, requester_id, ice_tx }) => {
+    // Likewise, on a private relay.
+    let mut _org_session = None;
+    let bridge = session::classify(&first, my_tx.clone(), close_tx.clone(), &state.registry, addr, state.private.as_deref());
+    // On a private relay, ends this connection when its device is revoked.
+    let cut = cut_off(match &bridge {
+        Ok(Bridge::ViewerPaired { member: Some((claim, _)), .. }) | Ok(Bridge::HostRegistered { claim: Some(claim), .. }) => state.member(*claim),
+        _ => None,
+    });
+    tokio::pin!(cut);
+    let (peer_tx, peer_close_tx, registered_peer, meter) = match bridge {
+        Ok(Bridge::ViewerPaired { host_tx, host_close_tx, requester_id, ice_tx, member }) => {
+            _org_session = member.map(|(_, session)| session);
+            let turn = state.turn.as_ref().filter(|_| match (&state.private, &_org_session) {
+                (Some(private), Some(session)) => private.offers_turn(session.org()),
+                _ => true,
+            });
             // Minted here because this side's address is the one to limit.
             // The host's task waits on `ice_tx`, keeping its data back and
             // closing this socket if the host leaves meanwhile.
-            if let Some(turn) = &state.turn {
+            if let Some(turn) = turn {
                 let mut closed = close_rx.clone();
                 tokio::select! {
                     lease = turn.mint(addr) => _turn_lease = lease,
@@ -405,6 +455,11 @@ async fn handle(socket: WebSocket, state: RelayState, addr: IpAddr, guard: Optio
                         let _ = host_close_tx.send(Some(going_away()));
                         close_self(&close_tx, writer, going_away()).await;
                         state.log_event("connection_close", addr, "shutdown");
+                        return;
+                    }
+                    () = &mut cut => {
+                        close_revoked(&close_tx, writer, Some(&host_close_tx)).await;
+                        state.log_event("connection_close", addr, "revoked");
                         return;
                     }
                     _ = closed.changed() => {
@@ -419,41 +474,55 @@ async fn handle(socket: WebSocket, state: RelayState, addr: IpAddr, guard: Optio
             // Queued before this task forwards anything to the host, so the
             // host always reads `paired` first. The viewer's own `paired` is
             // sent by the host's task, the only one that forwards to it.
-            let _ = host_tx.send(session::paired_frame("host", &requester_id, &ice_servers)).await;
+            let _ = host_tx.send(session::paired_frame("host", &requester_id, &ice_servers, state.viewer_verified())).await;
             let _ = ice_tx.send(ice_servers);
             state.log_event("pairing_success", addr, "viewer");
             _session = Some(state.metrics.session_started());
-            (host_tx, host_close_tx, None)
+            let meter = _org_session.as_mut().map(|session| { session.start(); session.meter() });
+            (host_tx, host_close_tx, None, meter)
         }
-        Ok(Bridge::Presence { online }) => {
+        Ok(Bridge::Presence { online, round_trips_ms }) => {
             // Answer the query, then close: a presence socket never pairs.
-            let _ = my_tx.send(session::presence_frame(online)).await;
+            let _ = my_tx.send(session::presence_frame(online, round_trips_ms)).await;
             let _ = close_tx.send(Some(CloseFrame { code: 1000, reason: "presence".into() }));
             state.log_event("connection_close", addr, "presence");
             let _ = tokio::time::timeout(Duration::from_secs(2), writer).await;
             return;
         }
-        Ok(Bridge::HostRegistered { peer_id, notify_rx }) => {
-            let pairing = tokio::time::timeout(state.config.pair_timeout, notify_rx);
+        Ok(Bridge::HostRegistered { peer_id, notify_rx, claim }) => {
+            // A host whose pass runs out reconnects with its next one.
+            let wait = claim.and_then(|claim| state.member(claim)).map_or(state.config.pair_timeout, |member| member.remaining().min(state.config.pair_timeout));
+            let pairing = tokio::time::timeout(wait, notify_rx);
             tokio::pin!(pairing);
             // Watch the parked socket so a host that goes away is dropped at
             // once: viewers don't pair with a dead socket, and the host's
             // next registration doesn't count as a takeover.
             let mut early = Vec::new();
             let mut watching = true;
+            let mut probe = state.private.is_some().then(|| Probe::start(&ping));
+            let mut on_pong = || {
+                if let Some(round_trip) = probe.as_mut().and_then(|probe| probe.answered(&ping)) { state.registry.set_round_trip(&peer_id, &my_tx, round_trip); }
+            };
             let peer = loop {
                 tokio::select! {
                     biased;
                     result = &mut pairing => break result.ok().and_then(Result::ok),
                     _ = shutdown.changed() => { state.registry.unregister(&peer_id, &my_tx); close_self(&close_tx, writer, going_away()).await; state.log_event("connection_close", addr, "shutdown"); return; }
-                    left = watch_parked_host(&mut stream, &mut early), if watching => {
+                    () = &mut cut => {
+                        state.registry.unregister(&peer_id, &my_tx);
+                        let _ = my_tx.send(session::error_frame(protocol::control::ERROR_PASS_INVALID)).await;
+                        close_revoked(&close_tx, writer, None).await;
+                        state.log_event("connection_close", addr, "revoked");
+                        return;
+                    }
+                    left = watch_parked_host(&mut stream, &mut early, &mut on_pong), if watching => {
                         if left { state.registry.unregister(&peer_id, &my_tx); writer.abort(); state.log_event("connection_close", addr, "host_left"); return; }
                         // Too much early data: leave the rest in the socket.
                         watching = false;
                     }
                 }
             };
-            let Some(PairedViewer { tx: peer, close_tx: peer_close_tx, peer_id: requester_id, mut ice_rx }) = peer else {
+            let Some(PairedViewer { tx: peer, close_tx: peer_close_tx, peer_id: requester_id, mut ice_rx, meter }) = peer else {
                 state.registry.unregister(&peer_id, &my_tx);
                 close_self(&close_tx, writer, CloseFrame { code: 1000, reason: "pair timeout".into() }).await;
                 state.log_event("pairing_failure", addr, "pair_timeout");
@@ -473,7 +542,17 @@ async fn handle(socket: WebSocket, state: RelayState, addr: IpAddr, guard: Optio
                         state.log_event("connection_close", addr, "shutdown");
                         return;
                     }
-                    left = watch_parked_host(&mut stream, &mut early), if watching => {
+                    () = &mut cut => {
+                        state.registry.unregister(&peer_id, &my_tx);
+                        // As if this host had been offline.
+                        let reason = protocol::control::ERROR_PEER_UNAVAILABLE;
+                        let _ = peer.send(session::error_frame(reason)).await;
+                        let _ = peer_close_tx.send(Some(CloseFrame { code: 1008, reason: reason.into() }));
+                        close_revoked(&close_tx, writer, None).await;
+                        state.log_event("connection_close", addr, "revoked");
+                        return;
+                    }
+                    left = watch_parked_host(&mut stream, &mut early, &mut on_pong), if watching => {
                         if left {
                             state.registry.unregister(&peer_id, &my_tx);
                             // The viewer hears what it would have if it had
@@ -489,17 +568,17 @@ async fn handle(socket: WebSocket, state: RelayState, addr: IpAddr, guard: Optio
                     }
                 }
             };
-            let _ = my_tx.send(session::paired_frame("host", &requester_id, &ice_servers)).await;
+            let _ = my_tx.send(session::paired_frame("host", &requester_id, &ice_servers, state.viewer_verified())).await;
             state.log_event("pairing_success", addr, "host");
             // The viewer must read `paired` before any host data. Sending it
             // from the viewer's task raced this one forwarding early data.
-            let _ = peer.send(session::paired_frame("viewer", &peer_id, &ice_servers)).await;
+            let _ = peer.send(session::paired_frame("viewer", &peer_id, &ice_servers, None)).await;
             for frame in early {
                 let len = frame.len();
                 if !bytes.allow(len) || peer.send(frame).await.is_err() { break; }
-                state.metrics.relayed(len);
+                state.relayed(len, meter.as_ref());
             }
-            (peer, peer_close_tx, Some(peer_id))
+            (peer, peer_close_tx, Some(peer_id), meter)
         }
         Err(error) => {
             use protocol::control::*;
@@ -513,6 +592,9 @@ async fn handle(socket: WebSocket, state: RelayState, addr: IpAddr, guard: Optio
                 session::ClassifyError::InvalidConnect => ERROR_INVALID_CONNECT,
                 session::ClassifyError::PeerUnavailable => ERROR_PEER_UNAVAILABLE,
                 session::ClassifyError::InvalidControl => ERROR_INVALID_CONTROL,
+                session::ClassifyError::PassRequired => ERROR_PASS_REQUIRED,
+                session::ClassifyError::PassInvalid => ERROR_PASS_INVALID,
+                session::ClassifyError::OrgLimit => ERROR_ORG_LIMIT,
             };
             // Always say why: a bare close leaves the app guessing.
             let _ = my_tx.send(session::error_frame(reason)).await;
@@ -524,15 +606,18 @@ async fn handle(socket: WebSocket, state: RelayState, addr: IpAddr, guard: Optio
         }
     };
     let mut control = TokenBucket::new(state.config.session_control_burst, state.config.session_control_per_sec);
-    let stopped = forward_rest(&mut stream, peer_tx, close_rx, &mut bytes, &mut control, &state, &mut shutdown, addr).await;
+    let ended = forward_rest(&mut stream, peer_tx, close_rx, &mut bytes, &mut control, &state, &mut shutdown, addr, cut, meter).await;
     // The peer may have seen the shutdown first and closed this side already.
-    let stopping = stopped || *shutdown.borrow();
+    let stopping = ended == Ended::Shutdown || *shutdown.borrow();
     if let Some(peer_id) = registered_peer { state.registry.unregister(&peer_id, &my_tx); }
     if stopping {
         // Both ends are told the relay is going away, whichever handler
         // sees the shutdown first.
         let _ = peer_close_tx.send(Some(going_away()));
         close_self(&close_tx, writer, going_away()).await;
+    } else if ended == Ended::Revoked {
+        close_revoked(&close_tx, writer, Some(&peer_close_tx)).await;
+        state.log_event("connection_close", addr, "revoked");
     } else {
         close_peer(&peer_close_tx);
         writer.abort();
@@ -540,14 +625,19 @@ async fn handle(socket: WebSocket, state: RelayState, addr: IpAddr, guard: Optio
     log::info!("event=connection_close remote={addr} reason=eof_or_timeout active_connections={}", state.limits.active().saturating_sub(1));
 }
 
-/// Pipes this socket's frames to the peer until either side ends. Returns
-/// true when it stopped because the relay is shutting down.
+/// Why forwarding stopped.
+#[derive(PartialEq, Eq)]
+enum Ended { Closed, Shutdown, Revoked }
+
+/// Pipes this socket's frames to the peer until either side ends, the relay
+/// shuts down, or `cut` resolves.
 #[allow(clippy::too_many_arguments)]
-async fn forward_rest(stream: &mut futures_util::stream::SplitStream<WebSocket>, peer_tx: Outbound, mut close_rx: watch::Receiver<Option<CloseFrame>>, bytes: &mut TokenBucket, control: &mut TokenBucket, state: &RelayState, shutdown: &mut watch::Receiver<bool>, addr: IpAddr) -> bool {
+async fn forward_rest(stream: &mut futures_util::stream::SplitStream<WebSocket>, peer_tx: Outbound, mut close_rx: watch::Receiver<Option<CloseFrame>>, bytes: &mut TokenBucket, control: &mut TokenBucket, state: &RelayState, shutdown: &mut watch::Receiver<bool>, addr: IpAddr, mut cut: std::pin::Pin<&mut impl Future<Output = ()>>, meter: Option<Meter>) -> Ended {
     loop {
         let next = tokio::select! {
             _ = close_rx.changed() => break,
-            _ = shutdown.changed() => return true,
+            _ = shutdown.changed() => return Ended::Shutdown,
+            () = &mut cut => return Ended::Revoked,
             result = tokio::time::timeout(state.config.idle_timeout, stream.next()) => match result { Ok(value) => value, Err(_) => { state.log_event("connection_close", addr, "idle_timeout"); break; } },
         };
         let Some(Ok(msg)) = next else { break; };
@@ -556,14 +646,17 @@ async fn forward_rest(stream: &mut futures_util::stream::SplitStream<WebSocket>,
             if frame.first() == Some(&(protocol::Tag::Control as u8)) && !control.allow(1) { state.log_event("connection_rejected", addr, "signaling_rate"); break; }
             let len = frame.len();
             let queued = tokio::select! {
-                _ = shutdown.changed() => return true,
+                // The peer went away while its queue was full.
+                _ = close_rx.changed() => break,
+                _ = shutdown.changed() => return Ended::Shutdown,
+                () = &mut cut => return Ended::Revoked,
                 result = tokio::time::timeout(state.config.idle_timeout, peer_tx.send(Vec::from(frame))) => matches!(result, Ok(Ok(()))),
             };
             if !queued { break; }
-            state.metrics.relayed(len);
+            state.relayed(len, meter.as_ref());
         }
     }
-    false
+    Ended::Closed
 }
 
 /// Data a parked host may send before it is paired (some start their
@@ -572,7 +665,7 @@ const MAX_EARLY_BYTES: usize = 256 * 1024;
 
 /// Reads a parked host's socket, keeping data frames in `early`. Returns
 /// `true` when the host went away, `false` once `early` is full.
-async fn watch_parked_host(stream: &mut futures_util::stream::SplitStream<WebSocket>, early: &mut Vec<Vec<u8>>) -> bool {
+async fn watch_parked_host(stream: &mut futures_util::stream::SplitStream<WebSocket>, early: &mut Vec<Vec<u8>>, on_pong: &mut impl FnMut()) -> bool {
     loop {
         match stream.next().await {
             Some(Ok(Message::Binary(frame))) => {
@@ -581,8 +674,35 @@ async fn watch_parked_host(stream: &mut futures_util::stream::SplitStream<WebSoc
                 early.push(Vec::from(frame));
             }
             Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return true,
+            Some(Ok(Message::Pong(payload))) if payload == PROBE => on_pong(),
             Some(Ok(_)) => {}
         }
+    }
+}
+
+/// What this relay's own pings carry, to tell their answers apart.
+const PROBE: &[u8] = b"rtt";
+/// How many times to measure each registration. The shortest counts.
+const PROBES: u32 = 3;
+
+/// Measures the round trip to a waiting host, one ping at a time.
+struct Probe { sent: Instant, left: u32, best: Duration }
+
+impl Probe {
+    fn start(ping: &Notify) -> Self {
+        ping.notify_one();
+        Self { sent: Instant::now(), left: PROBES, best: Duration::MAX }
+    }
+
+    /// The best round trip so far, after an answer that was still due.
+    fn answered(&mut self, ping: &Notify) -> Option<Duration> {
+        self.left = self.left.checked_sub(1)?;
+        self.best = self.best.min(self.sent.elapsed());
+        if self.left > 0 {
+            self.sent = Instant::now();
+            ping.notify_one();
+        }
+        Some(self.best)
     }
 }
 
@@ -595,17 +715,45 @@ async fn close_self(close_tx: &CloseOutbound, writer: tokio::task::JoinHandle<()
     if tokio::time::timeout(CLOSE_FLUSH, writer).await.is_err() { log::debug!("writer did not flush its close frame in time"); }
 }
 
+/// Closes the socket of a device that lost its access, then its peer's.
+/// Unlike [`close_self`], a client that stops reading cannot hold it open.
+async fn close_revoked(close_tx: &CloseOutbound, writer: tokio::task::JoinHandle<()>, peer: Option<&CloseOutbound>) {
+    let stop = writer.abort_handle();
+    // In this order, so that the peer's task finds the reason already set.
+    let _ = close_tx.send(Some(CloseFrame { code: 1008, reason: protocol::control::ERROR_PASS_INVALID.into() }));
+    if let Some(peer) = peer { close_peer(peer); }
+    if tokio::time::timeout(CLOSE_FLUSH, writer).await.is_err() { log::debug!("writer did not flush its close frame in time"); }
+    stop.abort();
+}
+
 fn close_peer(peer_close_tx: &CloseOutbound) {
-    let _ = peer_close_tx.send(Some(CloseFrame { code: 1000, reason: "peer disconnected".into() }));
+    peer_close_tx.send_if_modified(|close| {
+        // A device that was just revoked is told that instead.
+        if close.as_ref().is_some_and(|close| close.reason.as_str() == protocol::control::ERROR_PASS_INVALID) { return false; }
+        *close = Some(CloseFrame { code: 1000, reason: "peer disconnected".into() });
+        true
+    });
 }
 
 impl RelayState {
+    /// `None` on a public relay.
+    fn member(&self, claim: registry::Claim) -> Option<Member> { self.private.as_ref().map(|private| private.member(claim)) }
+
+    /// What to tell a host about its viewer's ID. A private relay pairs no
+    /// viewer without checking its pass; a public one has nothing to say.
+    fn viewer_verified(&self) -> Option<bool> { self.private.is_some().then_some(true) }
+
+    fn relayed(&self, bytes: usize, meter: Option<&Meter>) {
+        self.metrics.relayed(bytes);
+        if let Some(meter) = meter { meter.add(bytes); }
+    }
+
     /// Logs a connection event. Refusals and drops are also counted for
     /// `/metrics`.
     fn log_event(&self, event: &str, addr: IpAddr, reason: &'static str) {
         log::info!("event={event} remote={addr} reason={reason}");
         match (event, reason) {
-            ("connection_rejected", _) | ("connection_close", "handshake" | "idle_timeout") => self.metrics.rejected("connection", reason),
+            ("connection_rejected", _) | ("connection_close", "handshake" | "idle_timeout" | "revoked") => self.metrics.rejected("connection", reason),
             ("pairing_failure", _) => self.metrics.rejected("pairing", reason),
             _ => {}
         }

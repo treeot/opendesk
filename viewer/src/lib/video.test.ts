@@ -67,13 +67,58 @@ describe("FramePolicy", () => {
     expect(policy.next(key(10), 0).decode).toBe(true);
   });
 
-  it("drops deltas once the decoder backs up", () => {
+  it("drops deltas once the decoder stays backed up", () => {
     const policy = new FramePolicy();
     policy.next(key(1), 0);
-    expect(policy.next(delta(2), 2).decode).toBe(true);
-    expect(policy.next(delta(3), 3)).toEqual({ decode: false, requestKeyframe: true });
+    expect(policy.next(delta(2), 3).decode).toBe(true);
+    // A brief spike is tolerated.
+    expect(policy.next(delta(3), 4).decode).toBe(true);
+    expect(policy.next(delta(4), 0).decode).toBe(true);
+    expect(policy.next(delta(5), 4).decode).toBe(true);
+    expect(policy.next(delta(6), 4).decode).toBe(true);
+    expect(policy.next(delta(7), 4)).toEqual({ decode: false, requestKeyframe: true });
     // Still skipping once the queue drains: the reference chain is broken.
-    expect(policy.next(delta(4), 0).decode).toBe(false);
+    expect(policy.next(delta(8), 0).decode).toBe(false);
+  });
+
+  describe("stale frames", () => {
+    const at = (seq: number, keyframe: boolean, timestampUs: number) => ({ seq, keyframe, timestampUs });
+
+    it("drops a delta that arrives well behind the best delay", () => {
+      const policy = new FramePolicy();
+      policy.next(at(1, true, 0), 0, 1000);
+      expect(policy.next(at(2, false, 16_000), 0, 1016).decode).toBe(true);
+      // 100 ms of jitter is fine.
+      expect(policy.next(at(3, false, 32_000), 0, 1132).decode).toBe(true);
+      expect(policy.next(at(4, false, 48_000), 0, 1250)).toEqual({ decode: false, requestKeyframe: true });
+      expect(policy.next(at(5, false, 64_000), 0, 1064).decode).toBe(false);
+    });
+
+    it("takes a new baseline from each keyframe", () => {
+      const policy = new FramePolicy();
+      policy.next(at(1, true, 0), 0, 1000);
+      // The path got slower for good: the next keyframe accepts it.
+      policy.next(at(2, false, 16_000), 0, 1416);
+      expect(policy.next(at(3, true, 32_000), 0, 1432).decode).toBe(true);
+      expect(policy.next(at(4, false, 48_000), 0, 1448).decode).toBe(true);
+    });
+
+    it("survives the u32 microsecond wrap", () => {
+      const policy = new FramePolicy();
+      const near = 2 ** 32 - 8_000;
+      policy.next(at(1, true, near), 0, 5000);
+      expect(policy.next(at(2, false, 8_000), 0, 5016).decode).toBe(true);
+      expect(policy.next(at(3, false, 24_000), 0, 5032).decode).toBe(true);
+    });
+
+    it("resets the baseline on waitForKeyframe", () => {
+      const policy = new FramePolicy();
+      policy.next(at(1, true, 0), 0, 1000);
+      policy.waitForKeyframe();
+      // A new session clock restarts at zero much later.
+      expect(policy.next(at(2, true, 0), 0, 90_000).decode).toBe(true);
+      expect(policy.next(at(3, false, 16_000), 0, 90_016).decode).toBe(true);
+    });
   });
 
   it("flushes the backlog before a keyframe when the decoder is behind", () => {

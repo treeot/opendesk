@@ -2,7 +2,7 @@
 import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-const { onVirtualDisplaySupport, onVirtualDisplayAdded, onVirtualDisplayRefused, addVirtualDisplay, removeVirtualDisplay, startVideo, requestKeyframe, closeDecoder, onAudioFrame, onMonitorList, onLinkStats, onFileOffer, onFileProgress, onFileDone, onFileError, onFileDrop, pickFile, startRecording, appendRecording, finishRecording, sendFile, respondFile, sendInput, selectMonitor, setInputMonitor, setAudioMuted, setClipboardSync, getConfig, onChatMessage, sendChat, onSecureAttentionSupport, onMultiMonitorSupport, onRestartSupport, onKeyboardModeSupport, onHostRestarting, onViewerAuth, requestRemoteRestart, onPrivacyModeSupport, onPrivacyModeChanged, onSessionRecording, setPrivacyMode, browseLocal, browseRemote, onRemoteListing, pullRemote, sendSecureAttention, getViewerPermissions, setViewerPermission, disconnectViewer, onViewerPermissions, onActivity, onMenuAction, setSessionMenu, setMaxBitrate, onCursorShape, onCursorHidden, setDecoderCodecs, setTextReadability, onInputSupport, decode, filesWindow, listenFn } = vi.hoisted(() => ({
+const { onVirtualDisplaySupport, onVirtualDisplayAdded, onVirtualDisplayRefused, addVirtualDisplay, removeVirtualDisplay, startVideo, requestKeyframe, closeDecoder, onAudioFrame, onMonitorList, onLinkStats, onFileOffer, onFileProgress, onFileDone, onFileError, onFileDrop, pickFile, startRecording, appendRecording, finishRecording, sendFile, respondFile, sendInput, selectMonitor, setInputMonitor, setAudioMuted, setClipboardSync, getConfig, onChatMessage, sendChat, onSecureAttentionSupport, onMultiMonitorSupport, onRestartSupport, onKeyboardModeSupport, onHostRestarting, onViewerAuth, requestRemoteRestart, onPrivacyModeSupport, onPrivacyModeChanged, onSessionRecording, setPrivacyMode, browseLocal, browseRemote, onRemoteListing, pullRemote, sendSecureAttention, getViewerPermissions, setViewerPermission, disconnectViewer, onViewerPermissions, onActivity, onMenuAction, setSessionMenu, setMaxBitrate, onCursorShape, onCursorHidden, onCursorUrl, setCursorSupport, setDecoderCodecs, setTextReadability, onInputSupport, decode, filesWindow, listenFn } = vi.hoisted(() => ({
   onVirtualDisplaySupport: vi.fn<(handler: (payload: { max: number }) => void) => Promise<() => void>>(() => Promise.resolve(vi.fn())),
   onVirtualDisplayAdded: vi.fn<(handler: (payload: { id: number }) => void) => Promise<() => void>>(() => Promise.resolve(vi.fn())),
   onVirtualDisplayRefused: vi.fn<(handler: (payload: { code: string }) => void) => Promise<() => void>>(() => Promise.resolve(vi.fn())),
@@ -61,6 +61,8 @@ const { onVirtualDisplaySupport, onVirtualDisplayAdded, onVirtualDisplayRefused,
     setTextReadability: vi.fn(() => Promise.resolve()),
   onCursorShape: vi.fn(() => Promise.resolve(vi.fn())),
   onCursorHidden: vi.fn(() => Promise.resolve(vi.fn())),
+  onCursorUrl: vi.fn<(handler: (payload: { url: string; hot_x: number; hot_y: number }) => void) => Promise<() => void>>(() => Promise.resolve(vi.fn())),
+  setCursorSupport: vi.fn(() => Promise.resolve()),
   onInputSupport: vi.fn<(handler: (payload: { relative_mouse?: boolean }) => void) => Promise<() => void>>(() => Promise.resolve(vi.fn())),
   decode: vi.fn(),
   filesWindow: { show: vi.fn(() => Promise.resolve()), hide: vi.fn(() => Promise.resolve()), setFocus: vi.fn(() => Promise.resolve()), isVisible: vi.fn(() => Promise.resolve(false)), close: vi.fn(() => Promise.resolve()), once: vi.fn((_name: string, cb: () => void) => { cb(); return Promise.resolve(vi.fn()); }) },
@@ -72,7 +74,7 @@ vi.mock("@tauri-apps/api/webviewWindow", () => ({
 }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: listenFn, emit: vi.fn(() => Promise.resolve()) }));
 
-vi.mock("../lib/api", () => ({ onVirtualDisplaySupport, onVirtualDisplayAdded, onVirtualDisplayRefused, addVirtualDisplay, removeVirtualDisplay, startVideo, requestKeyframe, onAudioFrame, onMonitorList, onLinkStats, onFileOffer, onFileProgress, onFileDone, onFileError, onFileDrop, pickFile, startRecording, appendRecording, finishRecording, sendFile, respondFile, sendInput, selectMonitor, setInputMonitor, setAudioMuted, setClipboardSync, getConfig, onChatMessage, sendChat, onSecureAttentionSupport, onMultiMonitorSupport, onRestartSupport, onKeyboardModeSupport, onHostRestarting, onViewerAuth, requestRemoteRestart, onPrivacyModeSupport, onPrivacyModeChanged, onSessionRecording, setPrivacyMode, browseLocal, browseRemote, onRemoteListing, pullRemote, sendSecureAttention, getViewerPermissions, setViewerPermission, disconnectViewer, onViewerPermissions, onActivity, onMenuAction, setSessionMenu, setMaxBitrate, onCursorShape, onCursorHidden, setDecoderCodecs, setTextReadability, onInputSupport, onRemoteClipboardFiles: vi.fn(() => Promise.resolve(() => {})), remoteClipboardFiles: vi.fn(() => Promise.resolve({ files: [] })) }));
+vi.mock("../lib/api", () => ({ onVirtualDisplaySupport, onVirtualDisplayAdded, onVirtualDisplayRefused, addVirtualDisplay, removeVirtualDisplay, startVideo, requestKeyframe, onAudioFrame, onMonitorList, onLinkStats, onFileOffer, onFileProgress, onFileDone, onFileError, onFileDrop, pickFile, startRecording, appendRecording, finishRecording, sendFile, respondFile, sendInput, selectMonitor, setInputMonitor, setAudioMuted, setClipboardSync, getConfig, onChatMessage, sendChat, onSecureAttentionSupport, onMultiMonitorSupport, onRestartSupport, onKeyboardModeSupport, onHostRestarting, onViewerAuth, requestRemoteRestart, onPrivacyModeSupport, onPrivacyModeChanged, onSessionRecording, setPrivacyMode, browseLocal, browseRemote, onRemoteListing, pullRemote, sendSecureAttention, getViewerPermissions, setViewerPermission, disconnectViewer, onViewerPermissions, onActivity, onMenuAction, setSessionMenu, setMaxBitrate, onCursorShape, onCursorHidden, onCursorUrl, setCursorSupport, setDecoderCodecs, setTextReadability, onInputSupport, onRemoteClipboardFiles: vi.fn(() => Promise.resolve(() => {})), remoteClipboardFiles: vi.fn(() => Promise.resolve({ files: [] })) }));
 vi.mock("../lib/decode", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../lib/decode")>()),
   makeDecoder: vi.fn(() => ({ push: decode, close: closeDecoder })),
@@ -242,6 +244,29 @@ describe("Session viewer transport", () => {
     view.rerender(<Session remoteId="123" role="viewer" status="in_session" onDisconnect={vi.fn()} />);
     act(() => report({ path: "direct", rtt_ms: 12 }));
     expect(view.container.querySelector(".session-toolbar__link")!.textContent).toBe("Direct·12 ms");
+  });
+
+  it("asks for the host's cursor once live and draws the cached URL it gets", async () => {
+    setCursorSupport.mockClear();
+    const view = render(<Session remoteId="123" role="viewer" status="connecting" onDisconnect={vi.fn()} />);
+    expect(setCursorSupport).not.toHaveBeenCalled();
+    view.rerender(<Session remoteId="123" role="viewer" status="in_session" onDisconnect={vi.fn()} />);
+    expect(setCursorSupport).toHaveBeenCalledOnce();
+    const canvas = view.container.querySelector("canvas") as HTMLCanvasElement;
+    act(() => latest(onCursorUrl)({ url: "data:image/png;base64,AA==", hot_x: 3, hot_y: 4 }));
+    expect(canvas.style.cursor).toContain("data:image/png;base64,AA==");
+    expect(canvas.style.cursor).toContain("3 4");
+  });
+
+  it("repeats a mute to the host when a session comes back", () => {
+    const view = render(<Session remoteId="123" role="viewer" status="in_session" onDisconnect={vi.fn()} />);
+    expect(setAudioMuted).not.toHaveBeenCalledWith(true);
+    fireEvent.click(view.getByRole("button", { name: "Mute audio" }));
+    expect(setAudioMuted).toHaveBeenLastCalledWith(true);
+    setAudioMuted.mockClear();
+    view.rerender(<Session remoteId="123" role="viewer" status="reconnecting" onDisconnect={vi.fn()} />);
+    view.rerender(<Session remoteId="123" role="viewer" status="in_session" onDisconnect={vi.fn()} />);
+    expect(setAudioMuted).toHaveBeenCalledWith(true);
   });
 
   it("shows when the host records the session, until the session ends", () => {

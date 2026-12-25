@@ -1,11 +1,15 @@
 import { useState, type FormEvent } from "react";
-import { formatId, normalizeId, relayUrlError } from "../lib/settings";
+import Topbar from "../components/Topbar";
+import type { CompanyLink } from "../lib/company";
+import { normalizeId, relayUrlError } from "../lib/settings";
 
 export interface ConnectRequest {
   target: string;
   password: string;
   authCode: string;
   relay: string;
+  /** Set when a link from a company's console chose the device. `relay` is unused then. */
+  company?: CompanyLink;
 }
 
 export interface ConnectFormProps {
@@ -43,15 +47,7 @@ export default function ConnectForm({ viewerId, relay: savedRelay, defaultRelay,
 
   return (
     <main className="app-shell web-shell">
-      <header className="topbar">
-        <a className="brand" href="https://opendesk.treeot.dev">
-          <svg className="brand-mark" viewBox="0 0 48 48" aria-hidden="true"><g fill="none" strokeWidth="6"><circle cx="19" cy="29" r="13" stroke="#22d3ee" /><circle cx="29" cy="19" r="13" stroke="#f5b921" /></g><circle cx="29" cy="19" r="5" fill="#22d3ee" /></svg>
-          OpenDesk
-        </a>
-        <div className="status mono" title="The host sees this ID when you connect">
-          YOUR ID <span className="web-own-id">{formatId(viewerId)}</span>
-        </div>
-      </header>
+      <Topbar viewerId={viewerId} />
       <section className="hero web-hero">
         <span className="eyebrow">BROWSER VIEWER</span>
         <h1>Control a computer from here.</h1>

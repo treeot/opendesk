@@ -57,7 +57,7 @@ struct Browser {
 impl Browser {
     async fn connect(addr: &str, password: &str, auth_code: &str) -> Self {
         let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws")).await.expect("browser connects");
-        let frame = connect_frame(HOST_ID, BROWSER_ID).unwrap();
+        let frame = connect_frame(HOST_ID, BROWSER_ID, None).unwrap();
         ws.send(Message::Binary(frame.into())).await.unwrap();
         Self { ws, session: ViewerSession::new(password, auth_code), started: Instant::now() }
     }
@@ -180,6 +180,26 @@ async fn browser_viewer_streams_and_controls_a_real_host() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn browser_video_starts_without_waiting_out_ice() {
+    let (addr, relay) = relay::spawn_test_server_with_handle().await;
+    let host_ws = register_host(&addr, &relay).await;
+    let (capturer, encoder) = fake_host_parts();
+    let injector = CountingInjector(Arc::new(AtomicUsize::new(0)));
+    let _host = tokio::spawn(async move {
+        run_host_session(host_ws, PASSWORD, "s1", capturer, encoder, injector).await.map_err(|error| error.to_string())
+    });
+
+    let mut browser = Browser::connect(&addr, PASSWORD, "").await;
+    assert_eq!(browser.next_within(Duration::from_secs(10)).await, Event::Authenticated);
+    // The browser's "gave up" signal sends the host to the relay at once,
+    // well before its 3 s ICE deadline.
+    let authenticated = Instant::now();
+    browser.video().await;
+    let waited = authenticated.elapsed();
+    assert!(waited < Duration::from_millis(2_500), "video took {waited:?} after authentication");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn wrong_password_gets_the_desktop_error() {
     let (addr, relay) = relay::spawn_test_server_with_handle().await;
     let host_ws = register_host(&addr, &relay).await;
@@ -240,6 +260,7 @@ fn reconnect_rules_match_host_core() {
         "connection closed during session",
         desktop::RELAY_LIMITED_MESSAGE,
         desktop::RELAY_REFUSED_MESSAGE,
+        desktop::ORG_LIMIT_MESSAGE,
         "connection closed: host stopped responding for 45s",
         "relay closed while connecting",
         "invalid pairing message",
@@ -296,9 +317,15 @@ fn reconnect_rules_match_host_core() {
         protocol::control::ERROR_RELAY_BUSY,
         protocol::control::ERROR_INVALID_CONNECT,
         protocol::control::ERROR_INVALID_CONTROL,
+        protocol::control::ERROR_ORG_LIMIT,
         "from_a_newer_relay",
     ] {
         assert_eq!(reconnect::connect_refusal_message(code), desktop::connect_refusal_message(code), "{code}");
+    }
+    // Same meaning, but a browser gets a new pass elsewhere, and can't by itself.
+    for code in [protocol::control::ERROR_PASS_REQUIRED, protocol::control::ERROR_PASS_INVALID] {
+        assert_eq!(desktop::classify_viewer_error(desktop::connect_refusal_message(code).unwrap()), desktop::DisconnectReason::RelayRefused);
+        assert_eq!(reconnect::classify_viewer_error(reconnect::connect_refusal_message(code).unwrap()), reconnect::DisconnectReason::PassRefused);
     }
     assert_eq!(reconnect::rejection_error("x"), desktop::rejection_error("x"));
     for attempt in 0..12 {

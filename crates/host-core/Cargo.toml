@@ -27,6 +27,7 @@ cpal = "0.18"
 opus = "0.4"
 arboard = "3.6.1"
 image = { version = "0.25.10", default-features = false, features = ["png"] }
+base64 = "0.22"
 log = "0.4"
 serde = { workspace = true }
 serde_json = { workspace = true }

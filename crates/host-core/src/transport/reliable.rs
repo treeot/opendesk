@@ -35,6 +35,13 @@ const MAX_PENDING_VIDEO: usize = 3;
 /// encodes fresh frames instead of building seconds of queue, and control
 /// frames never wait behind more than this many video frames.
 pub const MAX_VIDEO_IN_FLIGHT: usize = 2;
+/// Data bytes queued for or being written to the socket. Data goes out after
+/// everything else, and senders wait once this much is queued, so a file
+/// transfer cannot park megabytes in front of the socket.
+const MAX_DATA_IN_FLIGHT: usize = 256 * 1024;
+/// Video frames the writer sends in a row while data waits; then one data
+/// frame goes out.
+const VIDEO_BEFORE_DATA: usize = 2;
 /// KEX messages are small SPAKE2 values; 4 KiB rejects malformed growth.
 const MAX_KEX_BODY: usize = 4 * 1024;
 /// Control is JSON ICE/monitor/auth traffic; 64 KiB is far above normal use.
@@ -61,17 +68,23 @@ pub struct ReliableChannel<S> {
 }
 
 /// Cloneable sending handle for the session's single WebSocket writer.
+///
+/// The writer serves three queues in priority order: control, kex, input and
+/// audio first, then video, then data. Order is kept within each queue.
 #[derive(Clone)]
 pub struct ReliableSender {
-    writer_tx: mpsc::Sender<Outgoing>,
+    urgent_tx: mpsc::Sender<Outgoing>,
+    video_tx: mpsc::Sender<Outgoing>,
+    data_tx: mpsc::Sender<Outgoing>,
     video_budget: Arc<Semaphore>,
+    data_budget: Arc<Semaphore>,
 }
 
-/// A wrapped frame for the writer. A video frame carries its in-flight
-/// permit, released once the frame is written.
+/// A wrapped frame for the writer. Video and data frames carry their
+/// in-flight permit, released once the frame is written.
 struct Outgoing {
     bytes: Vec<u8>,
-    _video_permit: Option<OwnedSemaphorePermit>,
+    _permit: Option<OwnedSemaphorePermit>,
     /// Set by [`ReliableSender::flush`]: signalled once everything queued
     /// before it has been written.
     written: Option<oneshot::Sender<()>>,
@@ -82,11 +95,18 @@ pub struct VideoPermit(OwnedSemaphorePermit);
 
 impl ReliableSender {
     pub async fn send_frame(&self, tag: Tag, body: &[u8]) -> Result<(), TransportError> {
-        if tag == Tag::Video {
+        if is_video(tag) {
             let permit = self.video_permit().await?;
-            return self.send_video(permit, body).await;
+            return self.send_video_as(permit, tag, body).await;
         }
-        self.queue(Outgoing { bytes: frame::wrap(tag, body), _video_permit: None, written: None }).await
+        let bytes = frame::wrap(tag, body);
+        if tag == Tag::Data {
+            // A frame larger than the budget waits for all of it.
+            let cost = bytes.len().clamp(1, MAX_DATA_IN_FLIGHT) as u32;
+            let permit = Arc::clone(&self.data_budget).acquire_many_owned(cost).await.map_err(|_| TransportError::Closed)?;
+            return Self::queue(&self.data_tx, Outgoing { bytes, _permit: Some(permit), written: None }).await;
+        }
+        Self::queue(&self.urgent_tx, Outgoing { bytes, _permit: None, written: None }).await
     }
 
     /// Waits until fewer than [`MAX_VIDEO_IN_FLIGHT`] video frames are
@@ -101,7 +121,14 @@ impl ReliableSender {
 
     /// Queues a video frame using a permit from [`Self::video_permit`].
     pub async fn send_video(&self, permit: VideoPermit, body: &[u8]) -> Result<(), TransportError> {
-        self.queue(Outgoing { bytes: frame::wrap(Tag::Video, body), _video_permit: Some(permit.0), written: None }).await
+        self.send_video_as(permit, Tag::Video, body).await
+    }
+
+    /// Like [`Self::send_video`] for `Tag::Video` or `Tag::VideoAux`. Both
+    /// share the video queue and [`MAX_VIDEO_IN_FLIGHT`].
+    pub async fn send_video_as(&self, permit: VideoPermit, tag: Tag, body: &[u8]) -> Result<(), TransportError> {
+        debug_assert!(is_video(tag));
+        Self::queue(&self.video_tx, Outgoing { bytes: frame::wrap(tag, body), _permit: Some(permit.0), written: None }).await
     }
 
     /// Waits until every frame queued before this call has been written to
@@ -109,13 +136,21 @@ impl ReliableSender {
     /// matter (a rejection, a key confirmation), since dropping aborts the
     /// writer and discards whatever is still queued.
     pub async fn flush(&self) -> Result<(), TransportError> {
-        let (written, done) = oneshot::channel();
-        self.queue(Outgoing { bytes: Vec::new(), _video_permit: None, written: Some(written) }).await?;
-        done.await.map_err(|_| TransportError::Closed)
+        // One marker per queue: each fires once its queue is written up to it.
+        let mut done = Vec::with_capacity(3);
+        for tx in [&self.data_tx, &self.video_tx, &self.urgent_tx] {
+            let (written, signalled) = oneshot::channel();
+            Self::queue(tx, Outgoing { bytes: Vec::new(), _permit: None, written: Some(written) }).await?;
+            done.push(signalled);
+        }
+        for signalled in done {
+            signalled.await.map_err(|_| TransportError::Closed)?;
+        }
+        Ok(())
     }
 
-    async fn queue(&self, outgoing: Outgoing) -> Result<(), TransportError> {
-        self.writer_tx.send(outgoing).await.map_err(|_| TransportError::Closed)
+    async fn queue(tx: &mpsc::Sender<Outgoing>, outgoing: Outgoing) -> Result<(), TransportError> {
+        tx.send(outgoing).await.map_err(|_| TransportError::Closed)
     }
 }
 
@@ -126,8 +161,11 @@ where
     /// Start the reader and writer tasks for an already connected WebSocket.
     pub fn spawn(ws: WebSocketStream<S>) -> Self {
         let (sink, mut stream) = ws.split();
-        let (writer_tx, mut writer_rx) = mpsc::channel::<Outgoing>(CHANNEL_CAPACITY);
+        let (urgent_tx, mut urgent_rx) = mpsc::channel::<Outgoing>(CHANNEL_CAPACITY);
+        let (video_tx, mut video_rx) = mpsc::channel::<Outgoing>(CHANNEL_CAPACITY);
+        let (data_out_tx, mut data_out_rx) = mpsc::channel::<Outgoing>(CHANNEL_CAPACITY);
         let video_budget = Arc::new(Semaphore::new(MAX_VIDEO_IN_FLIGHT));
+        let data_budget = Arc::new(Semaphore::new(MAX_DATA_IN_FLIGHT));
         // One slot makes the staging-byte budgets below cover the channel too
         // (the slot is bounded by the largest frame for its path).
         let (data_tx, data_rx) = mpsc::channel::<Vec<u8>>(1);
@@ -138,8 +176,27 @@ where
 
         let writer_task = tokio::spawn(async move {
             let mut sink = sink;
-            // Each frame's video permit (if any) drops after it is written.
-            while let Some(Outgoing { bytes, _video_permit, written }) = writer_rx.recv().await {
+            let mut share = DataShare::default();
+            // Each frame's permit (if any) drops after it is written.
+            loop {
+                let (Outgoing { bytes, _permit, written }, class) = if share.data_first() {
+                    tokio::select! {
+                        biased;
+                        Some(outgoing) = urgent_rx.recv() => (outgoing, Class::Urgent),
+                        Some(outgoing) = data_out_rx.recv() => (outgoing, Class::Data),
+                        Some(outgoing) = video_rx.recv() => (outgoing, Class::Video),
+                        else => break,
+                    }
+                } else {
+                    tokio::select! {
+                        biased;
+                        Some(outgoing) = urgent_rx.recv() => (outgoing, Class::Urgent),
+                        Some(outgoing) = video_rx.recv() => (outgoing, Class::Video),
+                        Some(outgoing) = data_out_rx.recv() => (outgoing, Class::Data),
+                        else => break,
+                    }
+                };
+                share.served(class, written.is_some());
                 if let Some(written) = written {
                     let _ = written.send(());
                     continue;
@@ -156,28 +213,25 @@ where
             let mut pending_media = VecDeque::new();
             let mut pending_media_bytes = 0usize;
             loop {
-                let message = if let Some(body) = pending_data.front().cloned() {
-                    tokio::select! {
-                        result = data_tx.send(body) => {
-                            if result.is_err() { break; }
-                            let sent = pending_data.pop_front().expect("pending data exists");
-                            pending_data_bytes -= sent.len();
-                            continue;
-                        }
-                        message = stream.next() => message,
+                // Media first, then data, then the socket. A slow consumer of
+                // one stream does not hold up the other.
+                let message = tokio::select! {
+                    biased;
+                    permit = media_tx.reserve(), if !pending_media.is_empty() => {
+                        let Ok(permit) = permit else { break };
+                        let item: (Tag, Vec<u8>) = pending_media.pop_front().expect("pending media exists");
+                        pending_media_bytes -= item.1.len();
+                        permit.send(item);
+                        continue;
                     }
-                } else if let Some(item) = pending_media.front().cloned() {
-                    tokio::select! {
-                        result = media_tx.send(item) => {
-                            if result.is_err() { break; }
-                            let (_, sent) = pending_media.pop_front().expect("pending media exists");
-                            pending_media_bytes -= sent.len();
-                            continue;
-                        }
-                        message = stream.next() => message,
+                    permit = data_tx.reserve(), if !pending_data.is_empty() => {
+                        let Ok(permit) = permit else { break };
+                        let body: Vec<u8> = pending_data.pop_front().expect("pending data exists");
+                        pending_data_bytes -= body.len();
+                        permit.send(body);
+                        continue;
                     }
-                } else {
-                    stream.next().await
+                    message = stream.next() => message,
                 };
                 let Some(message) = message else { break };
                 let bytes = match message {
@@ -222,7 +276,7 @@ where
         });
 
         Self {
-            sender: ReliableSender { writer_tx, video_budget },
+            sender: ReliableSender { urgent_tx, video_tx, data_tx: data_out_tx, video_budget, data_budget },
             data_rx: Some(data_rx),
             media_rx: Some(media_rx),
             control_rx: Some(control_rx),
@@ -259,6 +313,33 @@ where
         self.control_rx.take()
     }
 }
+
+/// Writer queue a frame came from.
+#[derive(Clone, Copy)]
+enum Class { Urgent, Video, Data }
+
+/// Keeps data moving on a link saturated by video: after
+/// [`VIDEO_BEFORE_DATA`] video frames in a row, a waiting data frame goes
+/// before the next video frame. Urgent frames always go first.
+#[derive(Default)]
+struct DataShare {
+    video_streak: usize,
+}
+
+impl DataShare {
+    fn data_first(&self) -> bool { self.video_streak >= VIDEO_BEFORE_DATA }
+
+    /// Records a frame taken from `class`; flush markers do not count.
+    fn served(&mut self, class: Class, marker: bool) {
+        match class {
+            Class::Video if !marker => self.video_streak += 1,
+            Class::Data => self.video_streak = 0,
+            _ => {}
+        }
+    }
+}
+
+fn is_video(tag: Tag) -> bool { matches!(tag, Tag::Video | Tag::VideoAux) }
 
 fn max_body_size(tag: Tag) -> usize {
     match tag {
@@ -394,6 +475,138 @@ mod tests {
                 .unwrap(),
             Some((Tag::Video, b"still flowing".to_vec()))
         );
+    }
+
+    #[tokio::test]
+    async fn data_flows_while_media_consumer_is_wedged() {
+        let (left, right) = tokio::io::duplex(64 * 1024);
+        let left = WebSocketStream::from_raw_socket(left, Role::Client, None).await;
+        let right = WebSocketStream::from_raw_socket(right, Role::Server, None).await;
+        let a = ReliableChannel::spawn(left);
+        let mut b = ReliableChannel::spawn(right);
+        b.enable_application_traffic();
+        let _media_rx = b.take_media_rx().unwrap();
+        let mut data_rx = b.take_data_rx().unwrap();
+        a.send_frame(Tag::Audio, b"one").await.unwrap();
+        a.send_frame(Tag::Audio, b"two").await.unwrap();
+        for n in 0..4u8 {
+            a.send_frame(Tag::Data, &[n]).await.unwrap();
+        }
+        for n in 0..4u8 {
+            assert_eq!(timeout(Duration::from_secs(1), data_rx.recv()).await.unwrap(), Some(vec![n]));
+        }
+    }
+
+    #[tokio::test]
+    async fn control_overtakes_queued_data() {
+        // The far end is not read yet, so the writer stalls on the first frame.
+        let (left, right) = tokio::io::duplex(1024);
+        let left = WebSocketStream::from_raw_socket(left, Role::Client, None).await;
+        let a = ReliableChannel::spawn(left);
+        let chunk = 60 * 1024;
+        for n in 0..3u8 {
+            a.send_frame(Tag::Data, &vec![n; chunk]).await.unwrap();
+        }
+        a.send_frame(Tag::Control, b"keyframe please").await.unwrap();
+        tokio::task::yield_now().await;
+        let mut raw = WebSocketStream::from_raw_socket(right, Role::Server, None).await;
+        let mut order = Vec::new();
+        while order.len() < 4 {
+            let Message::Binary(bytes) = timeout(Duration::from_secs(2), raw.next()).await.unwrap().unwrap().unwrap() else { continue };
+            let (tag, body) = frame::unwrap(&bytes).unwrap();
+            order.push((tag, body[0]));
+        }
+        let data: Vec<u8> = order.iter().filter(|(tag, _)| *tag == Tag::Data).map(|(_, n)| *n).collect();
+        assert_eq!(data, vec![0, 1, 2], "data keeps its order");
+        let control = order.iter().position(|(tag, _)| *tag == Tag::Control).unwrap();
+        assert!(control <= 1, "control waits for at most the frame being written: {order:?}");
+    }
+
+    #[test]
+    fn data_gets_a_turn_after_a_run_of_video() {
+        let mut share = DataShare::default();
+        assert!(!share.data_first());
+        share.served(Class::Video, true);
+        share.served(Class::Urgent, false);
+        for _ in 0..VIDEO_BEFORE_DATA {
+            assert!(!share.data_first(), "video first while under its run");
+            share.served(Class::Video, false);
+        }
+        assert!(share.data_first());
+        share.served(Class::Urgent, false);
+        assert!(share.data_first(), "urgent frames do not reset the run");
+        share.served(Class::Data, false);
+        assert!(!share.data_first());
+    }
+
+    #[tokio::test]
+    async fn data_is_not_starved_by_saturating_video() {
+        let (left, right) = tokio::io::duplex(16 * 1024);
+        let left = WebSocketStream::from_raw_socket(left, Role::Client, None).await;
+        let right = WebSocketStream::from_raw_socket(right, Role::Server, None).await;
+        let a = ReliableChannel::spawn(left);
+        let mut b = ReliableChannel::spawn(right);
+        b.enable_application_traffic();
+        let mut data_rx = b.take_data_rx().unwrap();
+        let mut media_rx = b.take_media_rx().unwrap();
+        tokio::spawn(async move { while media_rx.recv().await.is_some() {} });
+        // Video is always waiting: a sender refills the queue as fast as
+        // permits come back.
+        let video = a.sender();
+        let flood = tokio::spawn(async move {
+            loop {
+                if video.send_frame(Tag::Video, &[0; 8 * 1024]).await.is_err() { break; }
+            }
+        });
+        tokio::task::yield_now().await;
+        for n in 0..4u8 {
+            timeout(Duration::from_secs(2), a.send_frame(Tag::Data, &[n; 1024])).await.expect("data queued").unwrap();
+        }
+        for n in 0..4u8 {
+            assert_eq!(timeout(Duration::from_secs(2), data_rx.recv()).await.expect("data delivered"), Some(vec![n; 1024]));
+        }
+        flood.abort();
+    }
+
+    #[tokio::test]
+    async fn video_aux_shares_the_video_budget() {
+        let (left, _right) = tokio::io::duplex(1024);
+        let left = WebSocketStream::from_raw_socket(left, Role::Client, None).await;
+        let channel = ReliableChannel::spawn(left);
+        let sender = channel.sender();
+        let mut queued = 0;
+        for _ in 0..MAX_VIDEO_IN_FLIGHT + 2 {
+            if timeout(Duration::from_millis(100), sender.send_frame(Tag::VideoAux, &[0; 4096])).await.is_err() {
+                break;
+            }
+            queued += 1;
+        }
+        assert_eq!(queued, MAX_VIDEO_IN_FLIGHT, "aux video waits for the video budget");
+        timeout(Duration::from_millis(100), sender.send_frame(Tag::Control, b"keyframe please"))
+            .await
+            .expect("control does not wait behind aux video")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn data_in_flight_is_bounded_but_control_is_not() {
+        let (left, _right) = tokio::io::duplex(1024);
+        let left = WebSocketStream::from_raw_socket(left, Role::Client, None).await;
+        let channel = ReliableChannel::spawn(left);
+        let sender = channel.sender();
+        let chunk = 64 * 1024;
+        let mut queued = 0;
+        for _ in 0..64 {
+            if timeout(Duration::from_millis(100), sender.send_frame(Tag::Data, &vec![0; chunk])).await.is_err() {
+                break;
+            }
+            queued += 1;
+        }
+        assert!(queued >= 1 && queued <= MAX_DATA_IN_FLIGHT / chunk, "queued {queued} data frames");
+        timeout(Duration::from_millis(100), sender.send_frame(Tag::Control, b"pong"))
+            .await
+            .expect("control does not wait for the data budget")
+            .unwrap();
     }
 
     #[tokio::test]

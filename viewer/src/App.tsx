@@ -22,7 +22,9 @@ export default function App() {
   const [session, setSession] = useState<api.SessionStarted | null>(null);
   const [target, setTarget] = useState("");
   const [twofa, setTwofa] = useState<"required" | "invalid" | null>(null);
-  const lastConnect = useRef<{ id: string; password: string } | null>(null);
+  // The relay from the last invite link, only ever used for the device it names.
+  const [invite, setInvite] = useState<{ id: string; relay: string } | null>(null);
+  const lastConnect = useRef<{ id: string; password: string; relay?: string } | null>(null);
   const [notice, setNotice] = useState<Notice | null>(null);
   const noticeId = useRef(0);
   const permissionsChecked = useRef(false);
@@ -33,17 +35,19 @@ export default function App() {
     setNotice({ id: noticeId.current, text, tone });
   }, []);
   const dismiss = useCallback(() => setNotice(null), []);
+  const openLink = useCallback(({ id, relay }: api.DeepLink) => { setTarget(id); setInvite(relay ? { id, relay } : null); }, []);
 
   // connect() returns once the attempt is spawned; the session screen waits
   // for the viewer-role session_started event, i.e. the host accepted.
-  const handleConnect = async (remoteId: string, password: string, authCode?: string) => {
+  const handleConnect = async (remoteId: string, password: string, relay?: string, authCode?: string) => {
     setTarget(remoteId);
-    lastConnect.current = { id: remoteId, password };
+    if (relay) setInvite({ id: remoteId, relay });
+    lastConnect.current = { id: remoteId, password, relay };
     setTwofa(null);
     setNotice(null);
     go("connecting");
     try {
-      await (authCode ? api.connect(remoteId, password, authCode) : api.connect(remoteId, password));
+      await (relay ? api.connect(remoteId, password, authCode, relay) : authCode ? api.connect(remoteId, password, authCode) : api.connect(remoteId, password));
     } catch (error) {
       if (screenRef.current === "connecting") go("home");
       throw error;
@@ -88,7 +92,7 @@ export default function App() {
       api.onError(({ message }) => active && notify(friendlyError(message))),
       api.onTwofaPrompt(({ reason }) => { if (active) setTwofa(reason); }),
       api.onHostNotice(({ message }) => active && notify(message, "info")),
-      api.onDeepLink((id) => { if (active) { setTarget(id); go("home"); } }),
+      api.onDeepLink((link) => { if (active) { openLink(link); go("home"); } }),
       api.onMenuAction((action) => {
         if (!active) return;
         if (action === "settings") go("home");
@@ -104,13 +108,13 @@ export default function App() {
       active = false;
       void unlisten.then((fns) => fns.forEach((fn) => fn()));
     };
-  }, [go, notify]);
+  }, [go, notify, openLink]);
 
   // An invite link that launched the app leaves a pending device ID; claim it
   // once and prefill the connect field.
   useEffect(() => {
-    void api.takeDeepLink().then((id) => { if (id) setTarget(id); }).catch(() => {});
-  }, []);
+    void api.takeDeepLink().then((link) => { if (link) openLink(link); }).catch(() => {});
+  }, [openLink]);
 
   // Once per launch, show the macOS permission checklist when something is
   // missing. Other platforms always report both as granted.
@@ -130,7 +134,7 @@ export default function App() {
   } else if (screen === "session" && session) {
     content = <Session remoteId={session.remote_id} role={session.role} status={session.role === "viewer" ? viewerStatus : status} onDisconnect={handleDisconnect} />;
   } else {
-    content = <Home status={status} initialTargetId={target} onConnect={handleConnect} onOpenPermissions={() => go("permissions")} />;
+    content = <Home status={status} initialTargetId={target} initialInvite={invite} onConnect={handleConnect} onOpenPermissions={() => go("permissions")} />;
   }
 
   return <NotifyContext.Provider value={notify}>
@@ -138,11 +142,11 @@ export default function App() {
     <Toast notice={notice} onDismiss={dismiss} />
     <UpdateBanner enabled={!import.meta.env.DEV} visible={screen === "home" && !request} />
     {session?.role === "host" && <IncomingFiles />}
-    {request && <IncomingRequest peerId={request.peer_id} known={request.known} onResolved={() => setRequest(null)} />}
+    {request && <IncomingRequest peerId={request.peer_id} known={request.known} label={request.label} managed={request.managed} onResolved={() => setRequest(null)} />}
     {twofa && <TwofaPrompt reason={twofa} onSubmit={(code) => {
       const last = lastConnect.current;
       setTwofa(null);
-      if (last) void handleConnect(last.id, last.password, code).catch((error: unknown) => notify(friendlyError(error)));
+      if (last) void handleConnect(last.id, last.password, last.relay, code).catch((error: unknown) => notify(friendlyError(error)));
     }} onCancel={() => setTwofa(null)} />}
   </NotifyContext.Provider>;
 }

@@ -6,8 +6,9 @@
 //! for all crypto, so a browser is just another viewer to the host.
 //!
 //! Media always goes through the relay. A browser cannot join the UDP direct
-//! path, so the host's ICE signals are ignored and the host falls back to
-//! the relay when its ICE deadline passes.
+//! path, so the host's ICE signals are ignored and the viewer sends ICE's
+//! "gave up" signal right after key confirmation, so the host uses the relay
+//! at once instead of waiting out its ICE deadline.
 
 pub mod filexfer;
 pub mod reconnect;
@@ -19,7 +20,7 @@ use protocol::{
     audio::AudioFrame,
     browse::BrowseMsg,
     chat::{ChatMsg, MAX_CHAT},
-    clipboard::{ClipboardContent, ClipboardMsg, MAX_CLIPBOARD, MAX_CLIPBOARD_IMAGE},
+    clipboard::{ClipboardContent, ClipboardMsg, MAX_CLIPBOARD, MAX_CLIPBOARD_IMAGE, MAX_CLIPBOARD_MSG},
     control::Control,
     crypto::{Opener, Sealer},
     datamsg::DataMsg,
@@ -28,6 +29,8 @@ use protocol::{
 };
 use reconnect::{host_ended_message, rejection_error};
 
+/// Wire form of host-core's `IceSignal::GaveUp`.
+const ICE_GAVE_UP: &str = "gave-up";
 const KEX_MSG: u8 = 0x01;
 const KEX_CONFIRM: u8 = 0x02;
 /// The host asks to redo the exchange with its next password (it accepts more
@@ -104,8 +107,23 @@ fn input_features(support: &Control) -> Vec<&'static str> {
     features
 }
 
-/// The relay `connect` frame that starts a session with `target`.
-pub fn connect_frame(target: &str, viewer_id: &str) -> Result<Vec<u8>, String> {
+/// The question to one of a company's relays whether it has `target`.
+pub fn find_frame(target: &str, pass: String) -> Vec<u8> {
+    frame::wrap(Tag::Control, &Control::Presence { ids: vec![target.into()], pass: Some(pass) }.to_bytes())
+}
+
+/// A relay's answer to [`find_frame`]: `None` if it doesn't have `target`,
+/// or else its round trip to `target` in milliseconds, if it knows that.
+pub fn found(answer: &[u8], target: &str) -> Option<Option<u32>> {
+    match frame::unwrap(answer).and_then(|(tag, body)| (tag == Tag::Control).then(|| Control::from_bytes(body))?) {
+        Some(Control::PresenceResult { online, round_trips_ms }) if online.iter().any(|id| id == target) => Some(round_trips_ms.get(target).copied()),
+        _ => None,
+    }
+}
+
+/// The relay `connect` frame that starts a session with `target`. A private
+/// relay needs a `pass` for `viewer_id`.
+pub fn connect_frame(target: &str, viewer_id: &str, pass: Option<String>) -> Result<Vec<u8>, String> {
     let nine_digits = |id: &str| id.len() == 9 && id.bytes().all(|byte| byte.is_ascii_digit());
     if !nine_digits(target) {
         return Err("target ID must be 9 digits".into());
@@ -113,10 +131,14 @@ pub fn connect_frame(target: &str, viewer_id: &str) -> Result<Vec<u8>, String> {
     if !nine_digits(viewer_id) {
         return Err("peer ID must be 9 digits".into());
     }
+    if pass.as_ref().is_some_and(|pass| pass.len() > protocol::pass::MAX_PASS_LEN) {
+        return Err("the relay pass is too long".into());
+    }
     let connect = Control::Connect {
         target: target.into(),
         peer_id: viewer_id.into(),
         ver: 1,
+        pass,
     };
     Ok(frame::wrap(Tag::Control, &connect.to_bytes()))
 }
@@ -249,6 +271,8 @@ pub struct ViewerSession {
     phase: Phase,
     kex_deadline: f64,
     kex_attempts: usize,
+    /// The relay's session name from `Paired`, which ICE signals carry.
+    ice_session: String,
 }
 
 impl ViewerSession {
@@ -261,6 +285,7 @@ impl ViewerSession {
             phase: Phase::Pairing,
             kex_deadline: f64::INFINITY,
             kex_attempts: 0,
+            ice_session: String::new(),
         }
     }
 
@@ -356,7 +381,10 @@ impl ViewerSession {
             return self.end("invalid pairing message");
         };
         match Control::from_bytes(body) {
-            Some(Control::Paired { .. }) => self.start_kex_attempt(now_ms),
+            Some(Control::Paired { session, .. }) => {
+                self.ice_session = session;
+                self.start_kex_attempt(now_ms)
+            }
             Some(Control::Error { code }) => self.end(
                 reconnect::connect_refusal_message(&code).unwrap_or("invalid pairing message"),
             ),
@@ -389,7 +417,17 @@ impl ViewerSession {
             code: self.auth_code.clone(),
         });
         self.phase = Phase::Session(live);
-        vec![Event::Send(auth), Event::Authenticated]
+        // A browser can't do ICE, so tell the host at once instead of letting
+        // it wait out its ICE deadline before streaming over the relay.
+        let gave_up = frame::wrap(
+            Tag::Control,
+            &Control::Ice {
+                session: self.ice_session.clone(),
+                cand: ICE_GAVE_UP.into(),
+            }
+            .to_bytes(),
+        );
+        vec![Event::Send(auth), Event::Send(gave_up), Event::Authenticated]
     }
 
     fn on_session(&mut self, live: &mut Live, message: &[u8], now_ms: f64) -> Vec<Event> {
@@ -569,13 +607,18 @@ impl ViewerSession {
     /// Seal local clipboard text for the host. Text only, capped at 1 MB:
     /// oversize text is dropped (`None`). `None` before authentication.
     pub fn clipboard(&mut self, text: &str) -> Option<Vec<u8>> {
-        if text.len() > MAX_CLIPBOARD {
+        // The host drops Data frames over 256 KiB, so check the real size.
+        if text.len() > MAX_CLIPBOARD.min(MAX_CLIPBOARD_MSG) {
+            return None;
+        }
+        let mut message = ClipboardMsg::text(0, text.to_owned());
+        if !message.fits_data_frame() {
             return None;
         }
         let live = self.live()?;
         live.clip_seq += 1;
-        let message = DataMsg::Clipboard(ClipboardMsg::text(live.clip_seq, text.to_owned()));
-        Some(live.data(&message))
+        message.seq = live.clip_seq;
+        Some(live.data(&DataMsg::Clipboard(message)))
     }
 
     /// Seal a PNG clipboard image. `None` when oversized or unauthenticated.
@@ -583,13 +626,14 @@ impl ViewerSession {
         if width == 0 || height == 0 || png.len() > MAX_CLIPBOARD_IMAGE {
             return None;
         }
+        let mut message = ClipboardMsg { seq: 0, content: ClipboardContent::Image { width, height, png } };
+        if !message.fits_data_frame() {
+            return None;
+        }
         let live = self.live()?;
         live.clip_seq += 1;
-        let message = DataMsg::Clipboard(ClipboardMsg {
-            seq: live.clip_seq,
-            content: ClipboardContent::Image { width, height, png },
-        });
-        Some(live.data(&message))
+        message.seq = live.clip_seq;
+        Some(live.data(&DataMsg::Clipboard(message)))
     }
 
     /// Offer a local file to the host under the page-chosen `id` (unique and
@@ -668,6 +712,11 @@ impl ViewerSession {
         Some(self.live()?.control(&Control::TextReadability { enabled }))
     }
 
+    /// Tell the host whether sound is playing here; off stops its audio.
+    pub fn set_audio(&mut self, on: bool) -> Option<Vec<u8>> {
+        Some(self.live()?.control(&Control::SetAudio { on }))
+    }
+
     /// Ask the host for a keyframe, e.g. after a decoder error.
     pub fn request_keyframe(&mut self) -> Option<Vec<u8>> {
         Some(self.live()?.control(&Control::RequestKeyframe))
@@ -706,6 +755,7 @@ mod tests {
                 peer_role: "viewer".into(),
                 peer_id: "123456789".into(),
                 ice_servers: Vec::new(),
+                viewer_verified: None,
             }
             .to_bytes(),
         )
@@ -789,6 +839,15 @@ mod tests {
             Control::from_bytes(&plain),
             Some(Control::AuthCode { .. })
         ));
+        // Right after it, the plaintext ICE "gave up" for the paired session.
+        let gave_up = sent(&out).remove(1);
+        let (Tag::Control, body) = frame::unwrap(&gave_up).unwrap() else {
+            panic!()
+        };
+        assert_eq!(
+            Control::from_bytes(body),
+            Some(Control::Ice { session: "s1".into(), cand: "gave-up".into() })
+        );
         assert!(out.contains(&Event::Authenticated));
         Ok(host)
     }
@@ -922,9 +981,25 @@ mod tests {
     }
 
     #[test]
+    fn a_relays_answer_says_whether_and_how_far() {
+        let question = find_frame("123456789", "odp1.a.b".into());
+        assert_eq!(Control::from_bytes(frame::unwrap(&question).unwrap().1), Some(Control::Presence { ids: vec!["123456789".into()], pass: Some("odp1.a.b".into()) }));
+        let answer = |online: &[&str], times: &[(&str, u32)]| {
+            let online = online.iter().map(|id| id.to_string()).collect();
+            let round_trips_ms = times.iter().map(|(id, ms)| (id.to_string(), *ms)).collect();
+            found(&frame::wrap(Tag::Control, &Control::PresenceResult { online, round_trips_ms }.to_bytes()), "123456789")
+        };
+        assert_eq!(answer(&["123456789"], &[("123456789", 42)]), Some(Some(42)));
+        assert_eq!(answer(&["123456789"], &[]), Some(None));
+        assert_eq!(answer(&["987654321"], &[("987654321", 42)]), None);
+        assert_eq!(found(&frame::wrap(Tag::Control, &Control::Error { code: "pass_invalid".into() }.to_bytes()), "123456789"), None);
+        assert_eq!(found(b"", "123456789"), None);
+    }
+
+    #[test]
     fn connect_frame_validates_ids() {
-        assert!(connect_frame("12345678", "123456789").is_err());
-        let bytes = connect_frame("123456789", "987654321").unwrap();
+        assert!(connect_frame("12345678", "123456789", None).is_err());
+        let bytes = connect_frame("123456789", "987654321", None).unwrap();
         let (Tag::Control, body) = frame::unwrap(&bytes).unwrap() else {
             panic!()
         };
@@ -933,9 +1008,15 @@ mod tests {
             Some(Control::Connect {
                 target: "123456789".into(),
                 peer_id: "987654321".into(),
-                ver: 1
+                ver: 1,
+                pass: None,
             })
         );
+        assert!(!bytes.windows(4).any(|part| part == b"pass"), "the frame relays have always seen");
+        let bytes = connect_frame("123456789", "987654321", Some("odp1.x.y".into())).unwrap();
+        let sent = Control::from_bytes(frame::unwrap(&bytes).unwrap().1);
+        assert!(matches!(sent, Some(Control::Connect { pass: Some(pass), .. }) if pass == "odp1.x.y"));
+        assert!(connect_frame("123456789", "987654321", Some("a".repeat(protocol::pass::MAX_PASS_LEN + 1))).is_err());
     }
 
     #[test]
@@ -1093,6 +1174,9 @@ mod tests {
         assert!(viewer
             .clipboard(&"x".repeat(protocol::clipboard::MAX_CLIPBOARD + 1))
             .is_none());
+        // So is anything the host's 256 KiB Data frame limit would drop.
+        assert!(viewer.clipboard(&"x".repeat(MAX_CLIPBOARD_MSG)).is_none());
+        assert!(viewer.clipboard_image(1, 1, vec![0; MAX_CLIPBOARD_MSG]).is_none());
         let image = ClipboardContent::Image {
             width: 1,
             height: 1,
@@ -1266,6 +1350,8 @@ mod tests {
         assert_eq!(host.open_control(&cap), Some(Control::SetMaxBitrate { bps: 3_000_000 }));
         let text = viewer.text_readability(true).unwrap();
         assert_eq!(host.open_control(&text), Some(Control::TextReadability { enabled: true }));
+        let sound = viewer.set_audio(false).unwrap();
+        assert_eq!(host.open_control(&sound), Some(Control::SetAudio { on: false }));
     }
 
     #[test]

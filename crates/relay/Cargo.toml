@@ -35,5 +35,12 @@ futures-util = "0.3"
 log = "0.4"
 env_logger = "0.11"
 
+[target.'cfg(unix)'.dependencies]
+# setsockopt(TCP_NOTSENT_LOWAT). Already in the tree.
+libc = "0.2"
+
 [dev-dependencies]
 tokio-tungstenite = "0.30"
+# To sign passes as the console would.
+base64 = "0.22"
+ed25519-dalek = "2"

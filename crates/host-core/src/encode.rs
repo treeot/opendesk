@@ -24,7 +24,7 @@ mod vaapi;
 mod videotoolbox;
 
 use openh264::{
-    encoder::{BitRate, Encoder as OpenH264Encoder, EncoderConfig, FrameRate, FrameType},
+    encoder::{BitRate, Complexity, Encoder as OpenH264Encoder, EncoderConfig, FrameRate, FrameType, UsageType},
     formats::{BgraSliceU8, YUVBuffer},
     OpenH264API,
 };
@@ -97,9 +97,12 @@ pub struct H264Encoder {
 
 impl H264Encoder {
     pub fn new(width: u16, height: u16, fps: u32, bitrate: u32) -> Result<Self, EncoderInitError> {
+        // Screen-content tuning and the fastest mode: lowest latency per frame.
         let config = EncoderConfig::new()
             .bitrate(BitRate::from_bps(bitrate))
-            .max_frame_rate(FrameRate::from_hz(fps as f32));
+            .max_frame_rate(FrameRate::from_hz(fps as f32))
+            .usage_type(UsageType::ScreenContentRealTime)
+            .complexity(Complexity::Low);
         let encoder = OpenH264Encoder::with_api_config(OpenH264API::from_source(), config)
             .map_err(|error| EncoderInitError(format!("openh264: {error}")))?;
 
@@ -189,6 +192,10 @@ impl Encoder for H264Encoder {
         let bitstream = self.encoder.encode(&yuv).ok()?;
         let keyframe = self.first_frame || bitstream.frame_type() == FrameType::IDR;
         let data = bitstream.to_vec();
+        // A skipped frame has no bitstream; send nothing for it.
+        if data.is_empty() {
+            return None;
+        }
         self.first_frame = false;
         if let Some(bps) = self.pending_bitrate.take() {
             self.apply_bitrate(bps);
@@ -236,7 +243,18 @@ fn is_parameter_or_aud(codec: Codec, nal: &[u8]) -> bool {
     }
 }
 
-/// Converts length-prefixed (AVCC / ISO 14496-15) NAL units into Annex B.
+/// Whether a NAL unit is filler data (H.264 type 12, HEVC type 38), which
+/// only pads the bitrate and is dropped before sending.
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+fn is_filler(codec: Codec, nal: &[u8]) -> bool {
+    match codec {
+        Codec::H264 => nal_unit_type(codec, nal) == 12,
+        Codec::Hevc => nal_unit_type(codec, nal) == 38,
+    }
+}
+
+/// Converts length-prefixed (AVCC / ISO 14496-15) NAL units into Annex B,
+/// dropping filler data.
 ///
 /// `length_size` is the size in bytes (1, 2 or 4) of each big-endian NAL
 /// length prefix. The converted NAL units are appended to `out`. Returns
@@ -261,10 +279,13 @@ pub(crate) fn avcc_to_annex_b(avcc: &[u8], length_size: usize, codec: Codec, out
             return None;
         }
         let (nal, tail) = tail.split_at(len);
+        rest = tail;
+        if is_filler(codec, nal) {
+            continue;
+        }
         idr |= is_keyframe_nal(codec, nal);
         out.extend_from_slice(&START_CODE);
         out.extend_from_slice(nal);
-        rest = tail;
     }
     Some(idr)
 }
@@ -384,12 +405,12 @@ impl ParameterSets {
 }
 
 /// Rewrites one encoded Annex B access unit to the module contract: 4-byte
-/// start codes, no access unit delimiters, parameter sets only on IDR access
+/// start codes, no access unit delimiters or filler, parameter sets only on IDR access
 /// units and there in front (in-band ones, else the cached `sets`).
 ///
 /// Returns `Err(())` if the stream is not Annex B or an IDR has no parameter
 /// sets to go with it, and `Ok(None)` if nothing is left to send (the access
-/// unit only held parameter sets or delimiters).
+/// unit only held parameter sets, delimiters or filler).
 #[cfg(any(target_os = "windows", test))]
 pub(crate) fn normalize_access_unit(
     stream: &[u8],
@@ -398,7 +419,7 @@ pub(crate) fn normalize_access_unit(
 ) -> Result<Option<EncodedFrame>, ()> {
     let nals = split_annex_b(stream).ok_or(())?;
     sets.update(nals.iter().copied());
-    let is_body = |nal: &&[u8]| !is_parameter_or_aud(codec, nal);
+    let is_body = |nal: &&[u8]| !is_parameter_or_aud(codec, nal) && !is_filler(codec, nal);
     if !nals.iter().any(is_body) {
         return Ok(None);
     }
@@ -926,6 +947,26 @@ pub(crate) mod tests {
             .expect("frame");
         assert!(!delta.keyframe);
         assert_eq!(delta.data, [0, 0, 0, 1, 0x41, 0x9A]);
+    }
+
+    #[test]
+    fn filler_data_is_dropped() {
+        let mut sets = ParameterSets::new(Codec::H264);
+        // Slice then H.264 filler (type 12).
+        let unit = [0, 0, 0, 1, 0x41, 0x9A, 0, 0, 0, 1, 0x0C, 0xFF, 0xFF, 0x80];
+        let frame = normalize_access_unit(&unit, Codec::H264, &mut sets).expect("Annex B").expect("frame");
+        assert_eq!(frame.data, [0, 0, 0, 1, 0x41, 0x9A]);
+        // Filler alone leaves nothing to send.
+        assert_eq!(normalize_access_unit(&[0, 0, 1, 0x0C, 0xFF, 0x80], Codec::H264, &mut sets).map(|f| f.is_some()), Ok(false));
+        // HEVC filler (type 38) next to a TRAIL_R slice.
+        let mut sets = ParameterSets::new(Codec::Hevc);
+        let unit = [0, 0, 0, 1, 0x02, 0x01, 0x11, 0, 0, 0, 1, 0x4C, 0x01, 0xFF, 0x80];
+        let frame = normalize_access_unit(&unit, Codec::Hevc, &mut sets).expect("Annex B").expect("frame");
+        assert_eq!(frame.data, [0, 0, 0, 1, 0x02, 0x01, 0x11]);
+        // AVCC input drops it too.
+        let mut out = Vec::new();
+        assert_eq!(avcc_to_annex_b(&[0, 0, 0, 2, 0x41, 0x9A, 0, 0, 0, 3, 0x0C, 0xFF, 0x80], 4, Codec::H264, &mut out), Some(false));
+        assert_eq!(out, [0, 0, 0, 1, 0x41, 0x9A]);
     }
 
     #[test]

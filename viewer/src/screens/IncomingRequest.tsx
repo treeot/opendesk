@@ -6,12 +6,16 @@ export interface IncomingRequestProps {
   peerId: string;
   /** On the known-devices list; still needs approval. */
   known?: boolean;
+  /** The company's name for this device, when its relay checked the ID. */
+  label?: string;
+  /** The company decides who may connect, so there is no list to add to. */
+  managed?: boolean;
   onResolved: () => void;
 }
 
 const FOCUSABLE = "button:not([disabled]), input:not([disabled]), [href], [tabindex]:not([tabindex='-1'])";
 
-export default function IncomingRequest({ peerId, known = false, onResolved }: IncomingRequestProps) {
+export default function IncomingRequest({ peerId, known = false, label, managed = false, onResolved }: IncomingRequestProps) {
   const [alwaysChecked, setAlwaysChecked] = useState(false);
   const [busy, setBusy] = useState(false);
   const dialogRef = useRef<HTMLElement>(null);
@@ -69,7 +73,7 @@ export default function IncomingRequest({ peerId, known = false, onResolved }: I
         <p className="incoming-lead">A device wants to view and control this computer.</p>
 
         <div className="request-details">
-          <div><span className="request-label">REQUESTING DEVICE</span><strong className="mono request-peer">{peerId}</strong>{known && <span className="request-known">Known device</span>}</div>
+          <div><span className="request-label">REQUESTING DEVICE</span><strong className="mono request-peer">{peerId}</strong>{label ? <span className="request-known">{label}</span> : known && <span className="request-known">Known device</span>}</div>
         </div>
 
         <div className="permission-summary" aria-label="Requested permissions">
@@ -77,7 +81,7 @@ export default function IncomingRequest({ peerId, known = false, onResolved }: I
           <div><span className="permission-check" aria-hidden="true">✓</span><span>Control mouse &amp; keyboard</span></div>
         </div>
 
-        <label className="always-allow"><input type="checkbox" checked={alwaysChecked} onChange={(event) => setAlwaysChecked(event.target.checked)} /> <span>Always allow this device</span></label>
+        {!managed && <label className="always-allow"><input type="checkbox" checked={alwaysChecked} onChange={(event) => setAlwaysChecked(event.target.checked)} /> <span>Always allow this device</span></label>}
         <div className="incoming-actions">
           <button ref={rejectRef} className="ghost-button" type="button" disabled={busy} onClick={() => void resolve(false)}>Reject</button>
           <button className="primary-button incoming-allow" type="button" disabled={busy} onClick={() => void resolve(true)}>Allow</button>

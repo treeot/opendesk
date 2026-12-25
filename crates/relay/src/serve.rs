@@ -45,6 +45,9 @@ pub async fn serve(listener: TcpListener, router: Router, header_timeout: Durati
         };
         // Nagle would delay small input and control frames behind video.
         let _ = tcp.set_nodelay(true);
+        // Keep the kernel's unsent backlog small so queued frames wait in the
+        // per-peer queue, where backpressure reaches the sending host.
+        let _ = limit_unsent(&tcp);
         let service = TowerToHyperService::new(router.clone().map_request(move |mut request: Request<Incoming>| {
             request.extensions_mut().insert(ConnectInfo(addr));
             request
@@ -68,4 +71,58 @@ pub async fn serve(listener: TcpListener, router: Router, header_timeout: Durati
 /// for shutdown any more, so that waits forever rather than stopping.
 pub(crate) async fn stopped(shutdown: &mut watch::Receiver<bool>) {
     if shutdown.wait_for(|stop| *stop).await.is_err() { std::future::pending::<()>().await; }
+}
+
+/// Unsent bytes the kernel may hold per socket (TCP_NOTSENT_LOWAT). Bytes in
+/// flight on the wire are not limited, so throughput is unaffected.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) const NOTSENT_LOWAT: i32 = 32 * 1024;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn limit_unsent(tcp: &tokio::net::TcpStream) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    #[cfg(target_os = "linux")]
+    const TCP_NOTSENT_LOWAT: libc::c_int = libc::TCP_NOTSENT_LOWAT;
+    // From <netinet/tcp.h>; libc does not export it for Apple targets.
+    #[cfg(target_os = "macos")]
+    const TCP_NOTSENT_LOWAT: libc::c_int = 0x201;
+    let value: libc::c_int = NOTSENT_LOWAT;
+    // SAFETY: a valid socket fd and a pointer to a c_int of the given size.
+    let result = unsafe {
+        libc::setsockopt(
+            tcp.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            TCP_NOTSENT_LOWAT,
+            (&value as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if result == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn limit_unsent(_tcp: &tokio::net::TcpStream) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod tests {
+    use std::os::fd::AsRawFd;
+
+    #[tokio::test]
+    async fn accepted_sockets_limit_unsent_bytes() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        super::limit_unsent(&tcp).unwrap();
+        #[cfg(target_os = "linux")]
+        let option = libc::TCP_NOTSENT_LOWAT;
+        #[cfg(target_os = "macos")]
+        let option = 0x201;
+        let mut value: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: a valid fd and an out pointer of the given size.
+        let result = unsafe { libc::getsockopt(tcp.as_raw_fd(), libc::IPPROTO_TCP, option, (&mut value as *mut libc::c_int).cast(), &mut len) };
+        assert_eq!(result, 0);
+        assert_eq!(value, super::NOTSENT_LOWAT);
+    }
 }

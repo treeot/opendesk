@@ -39,8 +39,16 @@ export function parseFrame(message: ArrayBuffer | Uint8Array): VideoFrame | null
   };
 }
 
-/** Decoder queue depth above which delta frames are dropped to shed latency. */
-export const MAX_DECODE_QUEUE = 2;
+/** Decoder queue depth that, held for BACKLOG_FRAMES frames in a row, drops deltas. */
+export const MAX_DECODE_QUEUE = 3;
+
+/** How many deltas in a row must see a deep queue before we give up on them. */
+export const BACKLOG_FRAMES = 3;
+
+/** A delta this far behind the fastest frame seen since the last keyframe is stale. */
+export const MAX_FRAME_LAG_MS = 150;
+
+const U32 = 2 ** 32;
 
 export type FrameAction =
   /** Decode the frame. `flush` discards the decoder's backlog first. */
@@ -51,31 +59,71 @@ export type FrameAction =
 /**
  * Decides which frames reach the decoder. A delta frame is only useful when
  * every frame since the last keyframe was decoded, so after a seq gap, a
- * backed-up decoder or a decoder reset we skip deltas until the next keyframe
- * and ask the host for one. Starts out waiting for a keyframe.
+ * backed-up decoder, a stale frame or a decoder reset we skip deltas until
+ * the next keyframe and ask the host for one. Starts out waiting for a keyframe.
+ *
+ * Staleness: the host stamps frames with its own session clock, so
+ * `arrival - timestamp` is constant plus network and queueing delay. Its
+ * minimum since the last keyframe is the best delay seen; a frame well above
+ * that arrived late and only adds lag.
  */
 export class FramePolicy {
   private lastSeq: number | undefined;
   private waitingForKeyframe = true;
+  private backlog = 0;
+  // Host timestamp unwrapped past the u32 microsecond wrap (~71 minutes).
+  private lastRawTs: number | undefined;
+  private unwrappedUs = 0;
+  private minOffsetMs: number | undefined;
 
   /** Skip deltas until the next keyframe (e.g. after the decoder was recreated). */
   waitForKeyframe() {
     this.waitingForKeyframe = true;
+    this.resetClock();
   }
 
   get waiting() {
     return this.waitingForKeyframe;
   }
 
-  next(frame: Pick<VideoFrame, "seq" | "keyframe">, decodeQueueSize: number): FrameAction {
+  private resetClock() {
+    this.lastRawTs = undefined;
+    this.unwrappedUs = 0;
+    this.minOffsetMs = undefined;
+  }
+
+  /** How far behind the best delay this frame is, in ms; 0 without a timestamp. */
+  private lag(timestampUs: number | undefined, nowMs: number | undefined): number {
+    if (timestampUs === undefined || nowMs === undefined) return 0;
+    if (this.lastRawTs !== undefined) {
+      // Signed u32 difference, so a wrap counts as a small step forward.
+      let step = (timestampUs - this.lastRawTs) % U32;
+      if (step < 0) step += U32;
+      if (step >= U32 / 2) step -= U32;
+      this.unwrappedUs += step;
+    }
+    this.lastRawTs = timestampUs;
+    const offset = nowMs - this.unwrappedUs / 1000;
+    if (this.minOffsetMs === undefined || offset < this.minOffsetMs) this.minOffsetMs = offset;
+    return offset - this.minOffsetMs;
+  }
+
+  next(frame: Pick<VideoFrame, "seq" | "keyframe"> & { timestampUs?: number }, decodeQueueSize: number, nowMs?: number): FrameAction {
     const gap = this.lastSeq !== undefined && frame.seq !== this.lastSeq + 1;
     this.lastSeq = frame.seq;
     if (frame.keyframe) {
       this.waitingForKeyframe = false;
+      this.backlog = 0;
+      // A keyframe (and so a reconnect) starts a fresh delay baseline.
+      this.resetClock();
+      this.lag(frame.timestampUs, nowMs);
       return { decode: true, flush: decodeQueueSize > MAX_DECODE_QUEUE, requestKeyframe: false };
     }
-    if (this.waitingForKeyframe || gap || decodeQueueSize > MAX_DECODE_QUEUE) {
+    this.backlog = decodeQueueSize > MAX_DECODE_QUEUE ? this.backlog + 1 : 0;
+    const stale = this.lag(frame.timestampUs, nowMs) > MAX_FRAME_LAG_MS;
+    if (this.waitingForKeyframe || gap || stale || this.backlog >= BACKLOG_FRAMES) {
       this.waitingForKeyframe = true;
+      this.backlog = 0;
       return { decode: false, requestKeyframe: true };
     }
     return { decode: true, flush: false, requestKeyframe: false };

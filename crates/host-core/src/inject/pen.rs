@@ -39,7 +39,7 @@ impl PenInjector {
 pub fn native_support() -> (bool, bool) {
     #[cfg(target_os = "windows")]
     {
-        native::available()
+        crate::desktop::on_input_desktop(native::available).unwrap_or_default()
     }
     #[cfg(not(target_os = "windows"))]
     {

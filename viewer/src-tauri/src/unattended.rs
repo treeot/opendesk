@@ -4,30 +4,13 @@
 //! so every read and write here turns a failure into a message the user can
 //! act on, and unattended access only counts as ready after a successful read.
 
-use crate::config::Config;
+use crate::{config::Config, windows_service::setup::Seal};
 use keyring::{Entry, Error};
-#[cfg(windows)]
-#[allow(unused_imports)]
-use std::{collections::HashMap, path::{Path, PathBuf}};
+use std::{collections::HashMap, path::{Path, PathBuf}, sync::{Mutex, OnceLock}};
 
 pub const SERVICE: &str = "opendesk";
 pub const USER: &str = "unattended";
 pub const TOTP_USER: &str = "unattended-totp";
-
-#[allow(dead_code)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SecretStoreKind {
-    UserKeyring,
-    MachineProtected,
-}
-
-/// Select the scope required by the process that will read the secret.
-/// A signed-in user keeps the existing keyring behavior; only the helper
-/// needs the machine-protected store while no interactive user exists.
-#[allow(dead_code)]
-pub fn secret_store_kind(helper_active: bool, user_signed_in: bool) -> SecretStoreKind {
-    if helper_active && !user_signed_in { SecretStoreKind::MachineProtected } else { SecretStoreKind::UserKeyring }
-}
 
 const PASSWORD: &str = "the unattended access password";
 const TOTP: &str = "the 2FA secret";
@@ -54,154 +37,87 @@ impl SecretStore for Keyring {
     }
 }
 
-#[cfg(windows)]
-pub struct MachineStore;
-
-#[cfg(windows)]
-fn machine_store_path() -> PathBuf {
-    std::env::var_os("ProgramData").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\ProgramData")).join("OpenDesk").join("secrets.json")
+/// The sign-in service's secrets: one file in its own folder, which only
+/// SYSTEM and Administrators can open, sealed on top of that so a stolen disk
+/// gives nothing away. `seal` is Windows' data protection; tests use another.
+pub struct MachineStore {
+    path: PathBuf,
+    seal: Seal,
+    unseal: Seal,
+    /// Every write replaces the whole file.
+    turn: Mutex<()>,
 }
 
-#[cfg(windows)]
 fn machine_error(error: impl std::fmt::Display) -> Error {
     Error::PlatformFailure(Box::new(std::io::Error::other(error.to_string())))
 }
 
-/// DPAPI with the machine scope. The secrets are never written in the clear:
-/// only code running on this machine (the SYSTEM service and Administrators,
-/// to whom the file is also locked down) can decrypt them, and a stolen disk
-/// cannot. The machine scope lets the signed-in user encrypt a secret that the
-/// SYSTEM service later reads.
-#[cfg(windows)]
-mod dpapi {
-    use windows_sys::Win32::Foundation::LocalFree;
-    use windows_sys::Win32::Security::Cryptography::{CryptProtectData, CryptUnprotectData, CRYPTPROTECT_LOCAL_MACHINE, CRYPT_INTEGER_BLOB};
-
-    fn blob(data: &[u8]) -> CRYPT_INTEGER_BLOB {
-        CRYPT_INTEGER_BLOB { cbData: data.len() as u32, pbData: data.as_ptr() as *mut u8 }
+impl MachineStore {
+    pub(crate) fn new(path: PathBuf, seal: Seal, unseal: Seal) -> Self {
+        Self { path, seal, unseal, turn: Mutex::new(()) }
     }
 
-    fn take(out: CRYPT_INTEGER_BLOB) -> Vec<u8> {
-        unsafe {
-            let bytes = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
-            LocalFree(out.pbData as *mut core::ffi::c_void);
-            bytes
-        }
+    /// Every secret. A file that can't be read is an error, not "no secrets":
+    /// a missing company sign-in would end the service's syncs for good.
+    pub(crate) fn read_all(&self) -> keyring::Result<HashMap<String, String>> {
+        let sealed = match std::fs::read(&self.path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
+            Err(error) => return Err(machine_error(error)),
+        };
+        let plain = (self.unseal)(&sealed).ok_or_else(|| machine_error("the sign-in service's secrets can't be decrypted"))?;
+        // Without the parser's message, which could quote a secret.
+        serde_json::from_slice(&plain).map_err(|_| machine_error("the sign-in service's secrets are damaged"))
     }
 
-    pub fn protect(plain: &[u8]) -> Option<Vec<u8>> {
-        let input = blob(plain);
-        let mut out = CRYPT_INTEGER_BLOB::default();
-        let ok = unsafe { CryptProtectData(&input, std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null(), CRYPTPROTECT_LOCAL_MACHINE, &mut out) };
-        (ok != 0).then(|| take(out))
-    }
-
-    pub fn unprotect(sealed: &[u8]) -> Option<Vec<u8>> {
-        let input = blob(sealed);
-        let mut out = CRYPT_INTEGER_BLOB::default();
-        let ok = unsafe { CryptUnprotectData(&input, std::ptr::null_mut(), std::ptr::null(), std::ptr::null(), std::ptr::null(), CRYPTPROTECT_LOCAL_MACHINE, &mut out) };
-        (ok != 0).then(|| take(out))
+    pub(crate) fn write_all(&self, secrets: &HashMap<String, String>) -> keyring::Result<()> {
+        let plain = serde_json::to_vec(secrets).map_err(machine_error)?;
+        let sealed = (self.seal)(&plain).ok_or_else(|| machine_error("the sign-in service's secrets can't be encrypted"))?;
+        crate::config::write_atomic(&self.path, &sealed).map_err(machine_error)
     }
 }
 
-/// Write a secrets file so only SYSTEM and Administrators can read it. The
-/// directory's inheritable permissions are reset *before* the file is created,
-/// so the file never exists with the broad ProgramData defaults, and the file
-/// itself is locked down too as a belt-and-braces second step.
-#[cfg(windows)]
-fn write_locked(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let dir = path.parent().ok_or("machine secret directory is missing")?;
-    std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
-    let lock = |target: &str| {
-        std::process::Command::new("icacls")
-            .args([target, "/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F"])
-            .status()
-            .map_err(|error| error.to_string())
-            .and_then(|status| status.success().then_some(()).ok_or_else(|| "could not protect the machine secret store".to_owned()))
-    };
-    lock(&dir.to_string_lossy())?;
-    std::fs::write(path, bytes).map_err(|error| error.to_string())?;
-    lock(&path.to_string_lossy())
-}
-
-/// Read and decrypt the machine secrets map. Missing file, failed decryption
-/// or bad JSON all read as "no secrets" so a tampered or stale file can never
-/// crash the service; it just falls back to needing approval.
-#[cfg(windows)]
-fn read_machine_secrets() -> Result<HashMap<String, String>, Error> {
-    let sealed = match std::fs::read(machine_store_path()) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Err(Error::NoEntry),
-        Err(error) => return Err(machine_error(error)),
-    };
-    let plain = dpapi::unprotect(&sealed).ok_or(Error::NoEntry)?;
-    Ok(serde_json::from_slice(&plain).unwrap_or_default())
-}
-
-#[cfg(windows)]
-fn write_machine_secrets(secrets: &HashMap<String, String>) -> keyring::Result<()> {
-    let plain = serde_json::to_vec(secrets).map_err(machine_error)?;
-    let sealed = dpapi::protect(&plain).ok_or_else(|| machine_error("DPAPI could not encrypt the machine secret store"))?;
-    write_locked(&machine_store_path(), &sealed).map_err(machine_error)
-}
-
-#[cfg(windows)]
 impl SecretStore for MachineStore {
     fn get(&self, user: &str) -> keyring::Result<String> {
-        read_machine_secrets()?.get(user).cloned().ok_or(Error::NoEntry)
+        let _turn = crate::lock_unpoisoned(&self.turn);
+        self.read_all()?.remove(user).ok_or(Error::NoEntry)
     }
     fn set(&self, user: &str, secret: &str) -> keyring::Result<()> {
-        let mut secrets = read_machine_secrets().unwrap_or_default();
+        let _turn = crate::lock_unpoisoned(&self.turn);
+        let mut secrets = self.read_all()?;
         secrets.insert(user.to_owned(), secret.to_owned());
-        write_machine_secrets(&secrets)
+        self.write_all(&secrets)
     }
     fn delete(&self, user: &str) -> keyring::Result<()> {
-        let mut secrets = read_machine_secrets()?;
+        let _turn = crate::lock_unpoisoned(&self.turn);
+        let mut secrets = self.read_all()?;
         if secrets.remove(user).is_none() { return Err(Error::NoEntry); }
-        write_machine_secrets(&secrets)
+        self.write_all(&secrets)
     }
 }
 
-#[cfg(windows)]
-pub fn stage_machine_store(data_dir: &Path) -> Result<(), String> {
-    let password = match read_password(&Keyring) { Lookup::Found(value) => value, Lookup::Missing => return Err("save unattended access before enabling the Windows sign-in service".into()), Lookup::Unavailable(error) => return Err(error) };
-    let mut secrets = HashMap::from([(USER.to_owned(), password)]);
-    if let Lookup::Found(secret) = read_totp_secret(&Keyring) { secrets.insert(TOTP_USER.to_owned(), secret); }
-    // Encrypt before the secrets ever touch the disk, and lock the staged file
-    // down too: it sits in ProgramData until the service promotes it.
-    let plain = serde_json::to_vec(&secrets).map_err(|error| error.to_string())?;
-    let sealed = dpapi::protect(&plain).ok_or("could not encrypt the staged secrets")?;
-    // Stage inside the user's own AppData with a plain write. The blob is already
-    // DPAPI-sealed and the folder is user-profile protected, so it needs no extra
-    // ACL. Do NOT use write_locked here: its SYSTEM+Administrators-only lockdown is
-    // meant for the ProgramData store and would strip the current user's access to
-    // their own app data, breaking the next write with Access denied (os error 5).
-    let staged = data_dir.join("service-secrets.json");
-    if let Some(parent) = staged.parent() { std::fs::create_dir_all(parent).map_err(|error| error.to_string())?; }
-    std::fs::write(&staged, &sealed).map_err(|error| error.to_string())
+/// Where this process keeps its secrets: the user's keyring, or in the
+/// sign-in service, which has no user, its own file.
+pub struct Active;
+
+static MACHINE: OnceLock<MachineStore> = OnceLock::new();
+
+/// Make [`Active`] mean `store` from now on.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn use_machine_store(store: MachineStore) {
+    let _ = MACHINE.set(store);
 }
 
-/// Remove the machine secret store. Called when the sign-in service is
-/// uninstalled so the unattended secret does not linger on disk.
-#[cfg(windows)]
-pub fn clear_machine_store() {
-    let _ = std::fs::remove_file(machine_store_path());
-}
-
-#[cfg(windows)]
-pub fn promote_staged_machine_store(data_dir: &Path) -> Result<(), String> {
-    let staged = data_dir.join("service-secrets.json");
-    // The staged file is already a DPAPI blob; move it to the machine store
-    // unchanged, locked down so only SYSTEM and Administrators can read it.
-    let sealed = std::fs::read(&staged).map_err(|error| error.to_string())?;
-    write_locked(&machine_store_path(), &sealed)?;
-    let _ = std::fs::remove_file(staged);
-    Ok(())
-}
-
-#[cfg(windows)]
-pub fn check_runtime_config(config: &Config) -> Check {
-    check(&MachineStore, config.unattended_enabled, config.unattended_password_set, config.unattended_twofa_enabled)
+impl SecretStore for Active {
+    fn get(&self, user: &str) -> keyring::Result<String> {
+        MACHINE.get().map_or_else(|| Keyring.get(user), |store| store.get(user))
+    }
+    fn set(&self, user: &str, secret: &str) -> keyring::Result<()> {
+        MACHINE.get().map_or_else(|| Keyring.set(user, secret), |store| store.set(user, secret))
+    }
+    fn delete(&self, user: &str) -> keyring::Result<()> {
+        MACHINE.get().map_or_else(|| Keyring.delete(user), |store| store.delete(user))
+    }
 }
 
 /// What to do when the keyring can't be used on this platform.
@@ -318,6 +234,62 @@ pub fn delete_contact_password(store: &impl SecretStore, id: &str) -> Result<(),
     }
 }
 
+const COMPANY: &str = "this device's company sign-in";
+pub(crate) const COMPANY_USER: &str = "company-device";
+
+/// The token this device signs in to its company's console with.
+pub fn read_company_token(store: &impl SecretStore) -> Lookup {
+    match store.get(COMPANY_USER) {
+        Ok(token) => Lookup::Found(token),
+        Err(Error::NoEntry) => Lookup::Missing,
+        Err(error) => {
+            log::warn!("could not read {COMPANY} from the keyring: {error}");
+            Lookup::Unavailable(format!("OpenDesk couldn't read {COMPANY} from the system keyring. {}", keyring_hint()))
+        }
+    }
+}
+
+pub fn save_company_token(store: &impl SecretStore, token: &str) -> Result<(), String> {
+    store.set(COMPANY_USER, token).map_err(|error| keyring_failure(Action::Save, COMPANY, &error))
+}
+
+pub fn delete_company_token(store: &impl SecretStore) -> Result<(), String> {
+    match store.delete(COMPANY_USER) {
+        Ok(()) | Err(Error::NoEntry) => Ok(()),
+        Err(error) => Err(keyring_failure(Action::Remove, COMPANY, &error)),
+    }
+}
+
+const PASSES_USER: &str = "company-passes";
+pub(crate) const PASSES_FILE: &str = "company-passes.json";
+/// Windows Credential Manager takes 2560 bytes of UTF-16. The others take
+/// more, but nothing here needs much.
+const PASSES_KEYRING_LIMIT: usize = if cfg!(windows) { 1200 } else { 16 * 1024 };
+
+/// Save the company's relay passes for the next start: in `store` like the
+/// sign-in they come with, or in a file only this user can read, as the
+/// registration token is, when they don't fit.
+pub fn save_company_passes(store: &impl SecretStore, dir: &Path, passes: &str) -> Result<(), String> {
+    let file = dir.join(PASSES_FILE);
+    if passes.len() <= PASSES_KEYRING_LIMIT && store.set(PASSES_USER, passes).is_ok() {
+        let _ = std::fs::remove_file(file);
+        return Ok(());
+    }
+    let _ = store.delete(PASSES_USER);
+    crate::config::write_atomic(&file, passes.as_bytes()).map_err(|error| error.to_string())
+}
+
+pub fn read_company_passes(store: &impl SecretStore, dir: &Path) -> Option<String> {
+    std::fs::read_to_string(dir.join(PASSES_FILE)).ok().or_else(|| store.get(PASSES_USER).ok())
+}
+
+pub fn delete_company_passes(store: &impl SecretStore, dir: &Path) {
+    let _ = std::fs::remove_file(dir.join(PASSES_FILE));
+    if let Err(error) = store.delete(PASSES_USER) {
+        if !matches!(error, Error::NoEntry) { log::warn!("could not remove the company's relay passes: {error}"); }
+    }
+}
+
 const PASSWORD_MISSING: &str = "The unattended access password is missing from the system keyring, so connections need your approval. Enter the password again and save.";
 const TOTP_MISSING: &str = "The 2FA secret is missing from the system keyring, so connections need your approval. Turn off \"Require 2FA code\" and set it up again.";
 
@@ -372,9 +344,9 @@ pub fn check(store: &impl SecretStore, enabled: bool, password_marker: bool, two
     }
 }
 
-/// [`check`] against the platform keyring with the saved settings.
+/// [`check`] against this process's secrets with the saved settings.
 pub fn check_config(config: &Config) -> Check {
-    check(&Keyring, config.unattended_enabled, config.unattended_password_set, config.unattended_twofa_enabled)
+    check(&Active, config.unattended_enabled, config.unattended_password_set, config.unattended_twofa_enabled)
 }
 
 /// Save the unattended access settings. A new password is written first; the
@@ -446,7 +418,7 @@ pub fn qr_modules(data: &str) -> Result<(usize, Vec<bool>), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{cell::RefCell, collections::HashMap};
+    use std::cell::RefCell;
 
     /// In-memory keyring. Users listed in `broken` fail every call with the
     /// error `fail` builds, the way a locked or missing keyring does.
@@ -490,10 +462,24 @@ mod tests {
     }
 
     #[test]
-    fn machine_store_is_selected_only_for_an_unattended_helper() {
-        assert_eq!(secret_store_kind(true, false), SecretStoreKind::MachineProtected);
-        assert_eq!(secret_store_kind(true, true), SecretStoreKind::UserKeyring);
-        assert_eq!(secret_store_kind(false, false), SecretStoreKind::UserKeyring);
+    fn the_services_secrets_are_sealed_and_never_quietly_empty() {
+        let dir = crate::company::mock::temp_dir("machine-store");
+        let flip: Seal = |bytes| Some(bytes.iter().map(|byte| byte ^ 0x5a).collect());
+        let path = dir.join("secrets.json");
+        let store = MachineStore::new(path.clone(), flip, flip);
+        assert!(matches!(store.get(USER), Err(Error::NoEntry)));
+        store.set(USER, "long-password-1").unwrap();
+        store.set(COMPANY_USER, "token").unwrap();
+        assert!(!String::from_utf8_lossy(&std::fs::read(&path).unwrap()).contains("long-password-1"));
+        store.delete(USER).unwrap();
+        assert_eq!(read_company_token(&store), Lookup::Found("token".into()));
+        // Damaged or undecryptable is not the same as never saved, and
+        // nothing overwrites it.
+        let broken = MachineStore::new(path.clone(), flip, |_| None);
+        assert!(matches!(read_company_token(&broken), Lookup::Unavailable(_)));
+        assert!(broken.set(USER, "x").is_err());
+        assert_eq!(read_company_token(&store), Lookup::Found("token".into()));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn settings(enabled: bool, password_set: bool, twofa: bool) -> Config {
@@ -675,6 +661,29 @@ mod tests {
         assert!(!has_contact_password(&store, "123456789"));
         // Forgetting one that is already gone is fine.
         assert_eq!(delete_contact_password(&store, "123456789"), Ok(()));
+    }
+
+    #[test]
+    fn passes_go_to_the_keyring_or_a_private_file() {
+        let dir = crate::company::mock::temp_dir("pass-store");
+        let store = FakeStore::default();
+        save_company_passes(&store, &dir, "small").unwrap();
+        assert_eq!(read_company_passes(&store, &dir).as_deref(), Some("small"));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "nothing on disk while the keyring takes it");
+        let big = "x".repeat(PASSES_KEYRING_LIMIT + 1);
+        for store in [store, FakeStore::broken(&[PASSES_USER], locked)] {
+            save_company_passes(&store, &dir, &big).unwrap();
+            assert_eq!(read_company_passes(&store, &dir), Some(big.clone()));
+            assert!(store.secrets.borrow().is_empty());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(std::fs::metadata(dir.join(PASSES_FILE)).unwrap().permissions().mode() & 0o777, 0o600);
+            }
+            delete_company_passes(&store, &dir);
+            assert_eq!(read_company_passes(&store, &dir), None);
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

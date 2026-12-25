@@ -166,13 +166,28 @@ describe("makeDecoder", () => {
   it("drops deltas when the decode queue backs up, then flushes it on the next keyframe", () => {
     const decoder = make();
     decoder.push(frame(1, true));
-    current().decodeQueueSize = 3;
+    current().decodeQueueSize = 4;
     decoder.push(frame(2, false));
-    expect(current().chunks).toHaveLength(1);
+    decoder.push(frame(3, false));
+    expect(current().chunks).toHaveLength(3);
+    decoder.push(frame(4, false));
+    expect(current().chunks).toHaveLength(3);
     expect(requestKeyframe).toHaveBeenCalledTimes(1);
-    decoder.push(frame(3, true));
+    decoder.push(frame(5, true));
     expect(current().resets).toBe(1);
-    expect(current().chunks.map((chunk) => chunk.type)).toEqual(["key", "key"]);
+    expect(current().chunks.map((chunk) => chunk.type)).toEqual(["key", "delta", "delta", "key"]);
+  });
+
+  it("skips a delta that arrives long after its timestamp and asks for a keyframe", () => {
+    const decoder = make();
+    clock = 1000;
+    decoder.push(frame(1, true));
+    clock = 1001;
+    decoder.push(frame(2, false));
+    clock = 1500;
+    decoder.push(frame(3, false));
+    expect(current().chunks.map((chunk) => chunk.type)).toEqual(["key", "delta"]);
+    expect(requestKeyframe).toHaveBeenCalledTimes(1);
   });
 
   it("recreates the decoder after an error and resumes from the next keyframe", () => {

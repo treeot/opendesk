@@ -35,6 +35,13 @@ describe("IncomingRequest", () => {
     expect(screen.getByRole("button", { name: "Allow" })).toBeTruthy();
   });
 
+  it("names a company device and leaves out the list the company replaces", () => {
+    render(<IncomingRequest peerId="987654321" known label="Sam (Laptop)" managed onResolved={vi.fn()} />);
+    expect(screen.getByText("Sam (Laptop)")).toBeTruthy();
+    expect(screen.queryByText("Known device")).toBeNull();
+    expect(screen.queryByLabelText("Always allow this device")).toBeNull();
+  });
+
   it("does not show an unverifiable fingerprint", () => {
     render(<IncomingRequest peerId="987654321" onResolved={vi.fn()} />);
     expect(screen.queryByText(/fingerprint/i)).toBeNull();

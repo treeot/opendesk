@@ -7,7 +7,9 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use crate::unattended;
+use crate::{company::CompanyMarker, unattended, windows_service::setup::ServiceRecord};
+
+pub(crate) const CONFIG_FILE: &str = "config.json";
 
 /// Release builds bake in the project's public relay via
 /// `OPENDESK_DEFAULT_RELAY` (set from a repo variable in release.yml); source
@@ -87,6 +89,16 @@ pub struct Config {
     /// default; viewers are told when it is on.
     #[serde(default)]
     pub record_incoming_sessions: bool,
+    /// The company this device joined, if any. See `company`: the settings
+    /// it decides are kept there, never here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub company: Option<CompanyMarker>,
+    /// The company's devices with a password saved in the keyring.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub company_passwords: Vec<String>,
+    /// Set while the Windows sign-in service runs with this user's settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_in_service: Option<ServiceRecord>,
 }
 
 fn default_true() -> bool { true }
@@ -117,6 +129,9 @@ impl Default for Config {
             allowed_hours: HoursSchedule::default(),
             idle_timeout_minutes: 0,
             record_incoming_sessions: false,
+            company: None,
+            company_passwords: Vec::new(),
+            sign_in_service: None,
         }
     }
 }
@@ -147,6 +162,38 @@ impl Config {
         self.registered_relays = Some(Vec::new());
     }
 
+    /// The sign-in service's copy: the same without what only the user's
+    /// own app needs.
+    pub(crate) fn for_service(&self) -> Self {
+        Self { recent_ids: Vec::new(), company_passwords: Vec::new(), sign_in_service: None, legacy_unattended_password: None, ..self.clone() }
+    }
+
+    /// These settings with a change that isn't made yet.
+    pub(crate) fn with(&self, change: impl FnOnce(&mut Self)) -> Self {
+        let mut config = self.clone();
+        change(&mut config);
+        config
+    }
+
+    /// A new ID and token for this config, registered nowhere yet.
+    pub(crate) fn with_new_identity(&self) -> Self {
+        self.with(Self::new_identity)
+    }
+
+    /// Take the ID and token of `other`.
+    fn take_identity(&mut self, other: &Self) {
+        self.id.clone_from(&other.id);
+        self.registration_token.clone_from(&other.registration_token);
+        self.registered_relays.clone_from(&other.registered_relays);
+    }
+
+    /// Whether the ID and token are whole.
+    pub(crate) fn check_identity(&self) -> Result<(), String> {
+        let id = self.id.len() == 9 && self.id.bytes().all(|byte| byte.is_ascii_digit());
+        let token = self.registration_token.len() == 64 && self.registration_token.bytes().all(|byte| byte.is_ascii_hexdigit());
+        if id && token { Ok(()) } else { Err("bad device ID".into()) }
+    }
+
     /// Ties the identity to `machine`. A config first seen on this machine
     /// keeps its identity; one made on a different machine gets a new one,
     /// since the original is presumably still using it. Returns whether the
@@ -165,6 +212,8 @@ impl Config {
 #[derive(Debug, Clone)]
 pub struct ConfigStore {
     path: PathBuf,
+    /// The sign-in service uses the user's ID, so it can't pick another.
+    fixed_identity: bool,
     pub config: Config,
 }
 
@@ -177,7 +226,7 @@ impl ConfigStore {
     fn load_on(app_data_dir: impl AsRef<Path>, machine: Option<String>) -> io::Result<Self> {
         let dir = app_data_dir.as_ref();
         fs::create_dir_all(dir)?;
-        let path = dir.join("config.json");
+        let path = dir.join(CONFIG_FILE);
         let mut config = match fs::read_to_string(&path) {
             Ok(contents) => match serde_json::from_str(&contents) {
                 Ok(config) => config,
@@ -212,9 +261,23 @@ impl ConfigStore {
         if config.bind_to_machine(machine) {
             log::info!("config was copied from another computer; this one gets its own device ID");
         }
-        let store = Self { path, config };
+        let store = Self { path, fixed_identity: false, config };
         store.save()?;
         Ok(store)
+    }
+
+    /// The sign-in service's settings in `dir`. Unlike [`ConfigStore::load`]
+    /// this never makes up any: without a whole config for this very computer
+    /// the service must not host.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn load_for_service(dir: &Path, machine: Option<String>) -> Result<Self, String> {
+        let path = dir.join(CONFIG_FILE);
+        let config: Config = serde_json::from_slice(&fs::read(&path).map_err(|error| error.to_string())?).map_err(|error| error.to_string())?;
+        config.check_identity()?;
+        if config.machine.is_some() && machine.is_some() && config.machine != machine {
+            return Err("these settings belong to another computer".into());
+        }
+        Ok(Self { path, fixed_identity: true, config })
     }
 
     pub fn save(&self) -> io::Result<()> {
@@ -237,18 +300,26 @@ impl ConfigStore {
     /// the new ID, or `None` when some relay has accepted the current ID:
     /// people may know it, so it is kept and the problem shown instead.
     pub fn replace_colliding_id(&mut self) -> Option<String> {
-        if !self.config.registered_relays().is_empty() {
+        if self.fixed_identity || !self.config.registered_relays().is_empty() {
             return None;
         }
-        Some(self.reset_identity())
-    }
-
-    /// A new ID and token on the user's request. Anyone who saved the old ID
-    /// needs the new one.
-    pub fn reset_identity(&mut self) -> String {
         self.config.new_identity();
         let _ = self.save();
+        Some(self.config.id.clone())
+    }
+
+    /// Switch to the ID and token of `next`, on the user's request. Anyone
+    /// who saved the old ID needs the new one.
+    pub(crate) fn reset_identity(&mut self, next: &Config) -> String {
+        self.config.take_identity(next);
+        let _ = self.save();
         self.config.id.clone()
+    }
+
+    pub(crate) fn set_sign_in_service(&mut self, record: Option<ServiceRecord>) {
+        if self.config.sign_in_service == record { return; }
+        self.config.sign_in_service = record;
+        if let Err(error) = self.save() { log::warn!("could not save the settings: {error}"); }
     }
 
     pub fn is_registered_on(&self, relay: &str) -> bool {
@@ -361,6 +432,22 @@ impl ConfigStore {
         self.save()
     }
 
+    /// The marker applies at once even if saving it fails, which the caller
+    /// has to deal with when it was taken away.
+    pub fn set_company(&mut self, company: Option<CompanyMarker>) -> io::Result<()> {
+        self.config.company = company;
+        self.save().inspect_err(|error| log::error!("could not save whether this device is in a company: {error}"))
+    }
+
+    /// Note whether company device `id` has a saved password. Returns
+    /// whether that was news.
+    pub fn set_company_password_saved(&mut self, id: &str, saved: bool) -> bool {
+        if self.config.company_passwords.iter().any(|known| known == id) == saved { return false; }
+        if saved { self.config.company_passwords.push(id.to_owned()); } else { self.config.company_passwords.retain(|known| known != id); }
+        if let Err(error) = self.save() { log::warn!("could not save the settings: {error}"); }
+        true
+    }
+
     pub fn set_record_incoming_sessions(&mut self, enabled: bool) -> io::Result<()> {
         self.config.record_incoming_sessions = enabled;
         self.save()
@@ -441,7 +528,12 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let suffix: String = suffix.iter().map(|byte| format!("{byte:02x}")).collect();
     let temp = dir.join(format!(".{file_name}.{suffix}.tmp"));
     let result = (|| {
-        let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        // These files hold the registration token and relay passes.
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(&temp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
@@ -604,11 +696,28 @@ mod tests {
         let mut store = ConfigStore::load(&dir).unwrap();
         store.mark_registered_on("wss://a/ws");
         let (id, token) = (store.config.id.clone(), store.config.registration_token.clone());
-        let new_id = store.reset_identity();
+        let next = store.config.with_new_identity();
+        let new_id = store.reset_identity(&next);
         assert_ne!(new_id, id);
         assert_ne!(store.config.registration_token, token);
         assert!(store.config.registered_relays().is_empty());
         assert_eq!(ConfigStore::load(&dir).unwrap().config.id, new_id);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_service_only_starts_with_a_whole_config_for_this_computer() {
+        let dir = test_dir();
+        let here = Some("machine-a".to_owned());
+        assert!(ConfigStore::load_for_service(&dir, here.clone()).is_err());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0, "it never makes up settings");
+        let user = ConfigStore::load_on(&dir, here.clone()).unwrap();
+        let mut service = ConfigStore::load_for_service(&dir, here.clone()).unwrap();
+        assert_eq!((&service.config.id, &service.config.registration_token), (&user.config.id, &user.config.registration_token));
+        assert_eq!(service.replace_colliding_id(), None, "even an ID no relay has seen is the user's");
+        assert!(ConfigStore::load_for_service(&dir, Some("machine-b".into())).is_err());
+        fs::write(dir.join(CONFIG_FILE), b"{\"id\":").unwrap();
+        assert!(ConfigStore::load_for_service(&dir, here).is_err());
         let _ = fs::remove_dir_all(dir);
     }
 
