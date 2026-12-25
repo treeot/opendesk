@@ -146,6 +146,9 @@ pub async fn connect(url: &str) -> Result<RelayWebSocket, tokio_tungstenite::tun
 /// the app's other TLS clients.
 pub fn install_crypto_provider() {
     static ONCE: std::sync::Once = std::sync::Once::new();
+    // ring lacks post-quantum key exchange, which rustls now flags as
+    // deprecated. It is still sound; aws-lc-rs would need a C toolchain.
+    #[allow(deprecated)]
     ONCE.call_once(|| {
         let _ = rustls::crypto::ring::default_provider().install_default();
     });

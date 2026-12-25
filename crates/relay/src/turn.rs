@@ -199,6 +199,9 @@ struct Api {
 }
 
 impl Api {
+    // ring lacks post-quantum key exchange, which rustls now flags as
+    // deprecated. It is still sound; aws-lc-rs would need a C toolchain.
+    #[allow(deprecated)]
     fn new(config: TurnConfig) -> Self {
         let connector = hyper_rustls::HttpsConnectorBuilder::new()
             .with_provider_and_webpki_roots(rustls::crypto::ring::default_provider())
