@@ -138,7 +138,7 @@ impl Console {
     fn batch(&self) -> Result<Bytes, String> {
         // First, as it can fail and collecting resets the counters.
         let mut random = [0; 16];
-        rustls::crypto::ring::default_provider().secure_random.fill(&mut random).map_err(|_| "no randomness for a batch id".to_owned())?;
+        crate::https::provider().secure_random.fill(&mut random).map_err(|_| "no randomness for a batch id".to_owned())?;
         Ok(serde_json::json!({
             "batch": Uuid::from_random(random),
             "version": env!("CARGO_PKG_VERSION"),
