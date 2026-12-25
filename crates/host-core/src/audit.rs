@@ -67,6 +67,9 @@ pub struct AuditEvent {
     /// sent file, or the target of a file manager change.
     #[serde(default)]
     pub path: Option<String>,
+    /// In a company: whether its relay checked `peer_id`. Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified: Option<bool>,
 }
 impl AuditEvent {
     pub fn new(event: impl Into<String>, peer_id: Option<String>) -> Self {
@@ -83,6 +86,7 @@ impl AuditEvent {
             filename: None,
             size_bytes: None,
             path: None,
+            verified: None,
         }
     }
 

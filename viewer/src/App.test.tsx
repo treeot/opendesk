@@ -20,7 +20,7 @@ const { listeners, mocks } = vi.hoisted(() => {
     onFileDrop: on("drop"), onPasswordRotated: on("password_rotated"), onIdentityChanged: on("identity_changed"),
     onIdentityConflicts: on("identity_conflicts"), getIdentityConflicts: () => Promise.resolve([]),
     permissionStatus: vi.fn(), connect: vi.fn(), disconnect: vi.fn(),
-    getIdentity: vi.fn(), getConfig: vi.fn(), getUnattendedStatus: vi.fn(), listContacts: vi.fn(), listAllowed: vi.fn(), startHosting: vi.fn(), getWindowsServiceStatus: vi.fn(), getStartAtSignIn: vi.fn(), getDisplayDriver: vi.fn(), closeKeepsRunning: vi.fn(),
+    getIdentity: vi.fn(), getConfig: vi.fn(), getUnattendedStatus: vi.fn(), listContacts: vi.fn(), listAllowed: vi.fn(), startHosting: vi.fn(), getWindowsServiceStatus: vi.fn(), onWindowsServiceStatus: on("windows_service_status"), getStartAtSignIn: vi.fn(), getDisplayDriver: vi.fn(), closeKeepsRunning: vi.fn(),
     sendInput: vi.fn(), respondToRequest: vi.fn(), respondFile: vi.fn(),
     getViewerPermissions: () => Promise.resolve({ control: true, files: true, clipboard: true, audio: true }),
     setViewerPermission: vi.fn(() => Promise.resolve()), disconnectViewer: vi.fn(() => Promise.resolve()),
@@ -30,7 +30,8 @@ const { listeners, mocks } = vi.hoisted(() => {
     setMaxBitrate: vi.fn(() => Promise.resolve()),
     setDecoderCodecs: vi.fn(() => Promise.resolve()),
     setTextReadability: vi.fn(() => Promise.resolve()),
-    onCursorShape: on("cursor_shape"), onCursorHidden: on("cursor_hidden"),
+    onCursorShape: on("cursor_shape"), onCursorHidden: on("cursor_hidden"), onCursorUrl: on("cursor_url"),
+    setCursorSupport: vi.fn(() => Promise.resolve()),
     onRemoteClipboardFiles: on("remote_clipboard_files"), remoteClipboardFiles: () => Promise.resolve({ files: [] }),
     onIdleWarning: on("idle_warning"), stayConnected: vi.fn(() => Promise.resolve()),
     listRecordings: () => Promise.resolve([]), deleteRecording: vi.fn(() => Promise.resolve()),
@@ -64,8 +65,23 @@ describe("App", () => {
   it("prefills the connect field from an opendesk:// deep link", async () => {
     render(<App />);
     const field = await screen.findByPlaceholderText("000 000 000");
-    emit("deep-link", "905218437");
+    emit("deep-link", { id: "905218437", relay: null });
     await waitFor(() => expect((field as HTMLInputElement).value).toBe("905218437"));
+  });
+  it("keeps an invite link's relay through the 2FA prompt", async () => {
+    render(<App />);
+    const field = await screen.findByPlaceholderText("000 000 000");
+    emit("deep-link", { id: "905218437", relay: "wss://eu.example.com/ws" });
+    await waitFor(() => expect((field as HTMLInputElement).value).toBe("905218437"));
+    fireEvent.click(screen.getByRole("button", { name: "Connect" }));
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.change(within(dialog).getByLabelText("Device password"), { target: { value: "secret" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Connect" }));
+    await waitFor(() => expect(mocks.connect).toHaveBeenLastCalledWith("905218437", "secret", undefined, "wss://eu.example.com/ws"));
+    emit("twofa_prompt", { reason: "required" });
+    fireEvent.change(await screen.findByRole("textbox"), { target: { value: "123456" } });
+    fireEvent.submit(screen.getByRole("textbox").closest("form") as HTMLFormElement);
+    await waitFor(() => expect(mocks.connect).toHaveBeenLastCalledWith("905218437", "secret", "123456", "wss://eu.example.com/ws"));
   });
 
   beforeEach(() => {
@@ -78,7 +94,7 @@ describe("App", () => {
     mocks.listContacts.mockResolvedValue([]);
     mocks.listAllowed.mockResolvedValue([]);
     mocks.startHosting.mockResolvedValue(undefined);
-    mocks.getWindowsServiceStatus.mockResolvedValue({ supported: false, installed: false, running: false });
+    mocks.getWindowsServiceStatus.mockResolvedValue({ supported: false, installed: false, running: false, needs_update: null });
     mocks.getStartAtSignIn.mockResolvedValue(false);
     mocks.getDisplayDriver.mockResolvedValue({ applies: false, installed: false, license: "" });
     mocks.closeKeepsRunning.mockResolvedValue(false);

@@ -40,26 +40,34 @@ pub fn enable() -> Result<PrivacyMode, String> {
 
 #[cfg(windows)]
 mod windows_impl {
-    use std::sync::mpsc;
+    use crate::desktop::{follow, follow_here, Follow, InputDesktop};
+    use std::{sync::mpsc, time::Duration};
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM, COLORREF};
     use windows::Win32::Graphics::Gdi::{CreateSolidBrush, GetStockObject, BLACK_BRUSH, HBRUSH};
     use windows::Win32::UI::Input::KeyboardAndMouse::BlockInput;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, GetSystemMetrics,
-        PostMessageW, RegisterClassW, SetWindowDisplayAffinity, ShowWindow, TranslateMessage,
+        PostMessageW, PostQuitMessage, RegisterClassW, SetWindowDisplayAffinity, ShowWindow, TranslateMessage,
         HWND_TOPMOST, MSG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-        SW_SHOW, WDA_EXCLUDEFROMCAPTURE, WM_CLOSE, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+        SW_SHOW, WDA_EXCLUDEFROMCAPTURE, WM_CLOSE, WM_DESTROY, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
         WS_EX_TOPMOST, WS_POPUP,
     };
     use windows::core::{w, PCWSTR};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 
+    /// How soon the mode follows Windows to another desktop.
+    const FOLLOW_EVERY: Duration = Duration::from_millis(250);
+
     /// An active privacy mode on Windows: local input blocked and a black,
     /// capture-excluded cover shown. Dropping it undoes both.
+    ///
+    /// Windows only lets the thread that blocked input unblock it, and ends
+    /// the block itself for Ctrl+Alt+Del and other desktops, so one thread
+    /// does both and follows the desktop. It has no windows, which would tie
+    /// it to one; the cover has a thread of its own.
     pub(super) struct Active {
-        /// The thread running the cover window's message loop, and the window to
-        /// close when tearing down.
-        cover: Option<Cover>,
+        stop: Option<mpsc::Sender<()>>,
+        thread: Option<std::thread::JoinHandle<()>>,
     }
 
     struct Cover {
@@ -69,34 +77,56 @@ mod windows_impl {
 
     impl Active {
         pub(super) fn enter() -> Result<Self, String> {
-            // Block local input first: this is the essential, reliable part.
-            // SAFETY: a plain Win32 call; injected input (SendInput) is
-            // unaffected, and input unblocks if this process exits.
-            unsafe {
-                BlockInput(true).map_err(|error| format!("could not block local input: {error}"))?;
-            }
-            // Best-effort cover: if it fails, input stays blocked and we log.
-            let cover = match Cover::show() {
-                Ok(cover) => Some(cover),
-                Err(error) => {
-                    log::warn!("privacy mode: screen cover failed ({error}); local input is still blocked");
-                    None
-                }
-            };
-            Ok(Self { cover })
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let (stop, stop_rx) = mpsc::channel();
+            let thread = std::thread::Builder::new()
+                .name("opendesk-privacy".into())
+                .spawn(move || keep(&ready_tx, &stop_rx))
+                .map_err(|error| error.to_string())?;
+            let active = Self { stop: Some(stop), thread: Some(thread) };
+            ready_rx.recv().map_err(|_| "the privacy thread stopped".to_owned())??;
+            Ok(active)
         }
     }
 
     impl Drop for Active {
         fn drop(&mut self) {
-            if let Some(cover) = self.cover.take() {
-                cover.close();
-            }
-            // SAFETY: restores local input; always runs, even on a panic.
-            unsafe {
-                let _ = BlockInput(false);
+            drop(self.stop.take());
+            if let Some(thread) = self.thread.take() { let _ = thread.join(); }
+        }
+    }
+
+    fn block(on: bool) -> Result<(), String> {
+        // SAFETY: a plain Win32 call; injected input (SendInput) is
+        // unaffected, and input unblocks if this process exits.
+        unsafe { BlockInput(on) }.map_err(|error| format!("could not block local input: {error}"))
+    }
+
+    fn show_cover() -> Option<Cover> {
+        Cover::show().inspect_err(|error| log::warn!("privacy mode: screen cover failed ({error}); local input is still blocked")).ok()
+    }
+
+    /// Holds the mode until `stop` closes.
+    fn keep(ready: &mpsc::Sender<Result<(), String>>, stop: &mpsc::Receiver<()>) {
+        let mut desktop = crate::windows_service::helper_active().then(InputDesktop::new);
+        if let Some(desktop) = &mut desktop { follow(desktop, || {}); }
+        // Block local input first: this is the essential, reliable part.
+        if let Err(error) = block(true) {
+            let _ = ready.send(Err(error));
+            return;
+        }
+        let mut cover = show_cover();
+        let _ = ready.send(Ok(()));
+        while stop.recv_timeout(FOLLOW_EVERY) == Err(mpsc::RecvTimeoutError::Timeout) {
+            let Some(desktop) = &mut desktop else { continue };
+            let moved = follow(desktop, || if let Some(cover) = cover.take() { cover.close(); });
+            if moved == Follow::Moved {
+                if let Err(error) = block(true) { log::warn!("privacy mode: {error}"); }
+                cover = show_cover();
             }
         }
+        if let Some(cover) = cover { cover.close(); }
+        let _ = block(false);
     }
 
     impl Cover {
@@ -126,10 +156,17 @@ mod windows_impl {
     }
 
     extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        // Without this the thread would wait for messages forever.
+        if msg == WM_DESTROY {
+            unsafe { PostQuitMessage(0) };
+            return LRESULT(0);
+        }
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
 
     fn cover_thread(ready: &mpsc::Sender<Result<isize, String>>) {
+        // Before there is a window, which keeps the thread where it is.
+        follow_here();
         // SAFETY: standard window creation. The window owns its own message
         // loop on this thread; it is destroyed on WM_CLOSE from close().
         unsafe {
@@ -183,7 +220,6 @@ mod windows_impl {
                 let _ = TranslateMessage(&message);
                 DispatchMessageW(&message);
             }
-            let _ = DestroyWindow(hwnd);
         }
     }
 

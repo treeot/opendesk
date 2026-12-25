@@ -3,9 +3,11 @@
 //! rather than being silently replaced by a default.
 
 use crate::client_ip::{TrustedProxies, DEFAULT_TRUSTED_PROXIES};
+use crate::private::PrivateConfig;
 use crate::registry::RegistryConfig;
 use crate::turn::TurnConfig;
 use crate::RelayConfig;
+use protocol::pass::{PassKey, Uuid};
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -19,6 +21,14 @@ const DEFAULT_TURN_TTL_SECS: u64 = 12 * 3600;
 /// Cloudflare refuses a longer credential lifetime.
 const MAX_TURN_TTL_SECS: u64 = 48 * 3600;
 const DEFAULT_TURN_MAX_SESSIONS: usize = 100;
+/// Every key may be tried for each pass.
+const MAX_PASS_KEYS: usize = 8;
+// A private relay admits only devices with a pass, and a whole office often
+// shares one address, so its per-IP defaults are higher.
+const PRIVATE_MAX_CONNECTIONS_PER_IP: usize = 1000;
+const PRIVATE_NEW_ID_BURST: u32 = 1000;
+const PRIVATE_ATTEMPT_BURST: u32 = 200;
+const CONSOLE_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Every variable the relay reads, so a typo can be pointed out.
 const KNOWN: &[&str] = &[
@@ -30,6 +40,7 @@ const KNOWN: &[&str] = &[
     "RELAY_NEW_ID_REFILL_SECS", "RELAY_STATE_FILE", "RELAY_MAX_CONNECTIONS", "RELAY_MAX_CONNECTIONS_PER_IP",
     "RELAY_TRUSTED_PROXIES", "RELAY_SHUTDOWN_GRACE_SECS", "RELAY_METRICS_ADDR",
     "RELAY_TURN_KEY_ID", "RELAY_TURN_KEY_API_TOKEN", "RELAY_TURN_TTL_SECS", "RELAY_TURN_MAX_SESSIONS",
+    "RELAY_CONSOLE_URL", "RELAY_CONSOLE_TOKEN", "RELAY_ID", "RELAY_PASS_KEYS",
 ];
 
 /// Validated relay settings.
@@ -42,6 +53,8 @@ pub struct Settings {
     pub(crate) proxies: TrustedProxies,
     /// `None` leaves TURN off.
     pub(crate) turn: Option<TurnConfig>,
+    /// `None` serves everyone and ignores passes.
+    pub(crate) private: Option<PrivateConfig>,
     port: u16,
     shutdown_grace: Duration,
     metrics_addr: Option<SocketAddr>,
@@ -75,7 +88,9 @@ impl Settings {
     /// Reads settings through `lookup` instead of the process environment.
     pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
         let mut env = Env { lookup: &lookup, errors: Vec::new() };
-        let defaults = RelayConfig::default();
+        let private = env.private();
+        let mut defaults = RelayConfig::default();
+        if private.is_some() { defaults.connection_attempt_burst = PRIVATE_ATTEMPT_BURST; }
         let relay = RelayConfig {
             session_control_burst: env.u64("RELAY_SESSION_CONTROL_BURST", defaults.session_control_burst),
             session_control_per_sec: env.u64("RELAY_SESSION_CONTROL_PER_SEC", defaults.session_control_per_sec),
@@ -96,7 +111,8 @@ impl Settings {
             ));
         }
 
-        let defaults = RegistryConfig::default();
+        let mut defaults = RegistryConfig::default();
+        if private.is_some() { defaults.new_id_burst = PRIVATE_NEW_ID_BURST; }
         // RELAY_OWNERSHIP_GRACE_SECS is the older name for the lease.
         let old_lease = env.secs("RELAY_OWNERSHIP_GRACE_SECS", defaults.lease);
         let registry = RegistryConfig {
@@ -132,14 +148,16 @@ impl Settings {
         });
 
         let turn = env.turn();
+        let per_ip = if private.is_some() { PRIVATE_MAX_CONNECTIONS_PER_IP } else { DEFAULT_MAX_CONNECTIONS_PER_IP };
 
         let settings = Self {
             relay,
             registry,
             max_connections: env.usize("RELAY_MAX_CONNECTIONS", DEFAULT_MAX_CONNECTIONS),
-            max_connections_per_ip: env.usize("RELAY_MAX_CONNECTIONS_PER_IP", DEFAULT_MAX_CONNECTIONS_PER_IP),
+            max_connections_per_ip: env.usize("RELAY_MAX_CONNECTIONS_PER_IP", per_ip),
             proxies,
             turn,
+            private,
             port,
             shutdown_grace: env.secs("RELAY_SHUTDOWN_GRACE_SECS", Duration::from_secs(DEFAULT_SHUTDOWN_GRACE_SECS)),
             metrics_addr,
@@ -164,6 +182,12 @@ impl Settings {
     #[doc(hidden)]
     pub fn set_turn_api_base(&mut self, base: &str) {
         if let Some(turn) = &mut self.turn { turn.api_base = base.to_owned(); }
+    }
+
+    /// Syncs with the console this often instead of every minute. For tests only.
+    #[doc(hidden)]
+    pub fn set_console_interval(&mut self, interval: Duration) {
+        if let Some(private) = &mut self.private { private.interval = interval; }
     }
 }
 
@@ -210,6 +234,30 @@ impl Env<'_> {
         if !crate::turn::url_safe(&key_id) { self.errors.push("RELAY_TURN_KEY_ID must be the key's ID from the Cloudflare dashboard (letters and digits)".into()); return None; }
         if !token.bytes().all(|byte| byte.is_ascii_graphic()) { self.errors.push("RELAY_TURN_KEY_API_TOKEN contains spaces or other characters a token can't have".into()); return None; }
         Some(TurnConfig::new(key_id, token, ttl_secs, max_sessions))
+    }
+
+    /// Private mode, if all four of its settings are there. Like `turn`, this
+    /// never repeats a value: the token may be in the wrong variable.
+    fn private(&mut self) -> Option<PrivateConfig> {
+        const NAMES: [&str; 4] = ["RELAY_CONSOLE_URL", "RELAY_CONSOLE_TOKEN", "RELAY_ID", "RELAY_PASS_KEYS"];
+        let values = NAMES.map(|name| self.raw(name));
+        if values.iter().all(Option::is_none) { return None; }
+        let missing: Vec<&str> = NAMES.into_iter().zip(&values).filter(|(_, value)| value.is_none()).map(|(name, _)| name).collect();
+        let [Some(url), Some(token), Some(id), Some(keys)] = values else {
+            self.errors.push(format!("{} missing; set all of {} for a private relay, or none", missing.join(", "), NAMES.join(", ")));
+            return None;
+        };
+        let errors = self.errors.len();
+        let endpoint = crate::console::sync_endpoint(&url);
+        if endpoint.is_none() { self.errors.push("RELAY_CONSOLE_URL must be the console's address, such as https://console.example.com (http:// only for localhost)".into()); }
+        if !token.bytes().all(|byte| byte.is_ascii_graphic()) { self.errors.push("RELAY_CONSOLE_TOKEN contains spaces or other characters a token can't have".into()); }
+        let id = id.parse::<Uuid>();
+        if id.is_err() { self.errors.push("RELAY_ID must be this relay's UUID from the console".into()); }
+        let keys: Option<Vec<PassKey>> = keys.split(',').map(str::trim).filter(|key| !key.is_empty()).map(PassKey::parse).collect();
+        let keys = keys.filter(|keys| (1..=MAX_PASS_KEYS).contains(&keys.len()));
+        if keys.is_none() { self.errors.push(format!("RELAY_PASS_KEYS must be 1 to {MAX_PASS_KEYS} public keys from the console, separated by commas")); }
+        if self.errors.len() > errors { return None; }
+        Some(PrivateConfig { endpoint: endpoint?, token, relay_id: id.ok()?, keys: keys?, interval: CONSOLE_INTERVAL })
     }
 
     /// A whole number from 1 to `max`. Zero is refused rather than read as
@@ -299,6 +347,54 @@ mod tests {
             assert!(error.contains("RELAY_TURN_TTL_SECS"), "{error}");
         }
         assert!(with(&[("RELAY_TURN_MAX_SESSIONS", "0")]).is_err());
+    }
+
+    const PRIVATE: [(&str, &str); 4] = [
+        ("RELAY_CONSOLE_URL", "https://console.example.com/"), ("RELAY_CONSOLE_TOKEN", "s3cret"),
+        ("RELAY_ID", "00000000-0000-4000-8000-000000000003"), ("RELAY_PASS_KEYS", "6kpsY-KcUgq-9VB7Ey7F-ZVHdq6-vnuSQh7qaRRG0iw"),
+    ];
+
+    #[test]
+    fn a_private_relay_lets_an_office_share_an_address() {
+        let limits = |settings: &Settings| (settings.max_connections_per_ip, settings.registry.new_id_burst, settings.relay.connection_attempt_burst);
+        assert_eq!(limits(&with(&[]).unwrap()), (super::DEFAULT_MAX_CONNECTIONS_PER_IP, 20, 20));
+        assert_eq!(limits(&with(&PRIVATE).unwrap()), (1000, 1000, 200));
+        let mut set = PRIVATE.to_vec();
+        set.extend([("RELAY_MAX_CONNECTIONS_PER_IP", "7"), ("RELAY_NEW_ID_BURST", "8"), ("RELAY_CONNECTION_ATTEMPT_BURST", "9")]);
+        assert_eq!(limits(&with(&set).unwrap()), (7, 8, 9));
+    }
+
+    #[test]
+    fn private_mode_needs_all_four_settings() {
+        assert!(with(&[]).unwrap().private.is_none());
+        let private = with(&PRIVATE).unwrap().private.unwrap();
+        assert_eq!((private.endpoint.to_string().as_str(), private.keys.len()), ("https://console.example.com/api/relay/sync", 1));
+        assert!(!format!("{private:?}").contains("s3cret"), "{private:?}");
+        for (skipped, _) in PRIVATE {
+            let some: Vec<_> = PRIVATE.into_iter().filter(|(name, _)| *name != skipped).collect();
+            let error = with(&some).err().unwrap().to_string();
+            assert!(error.contains(&format!("{skipped} missing")), "{error}");
+        }
+        let error = with(&PRIVATE[1..2]).err().unwrap().to_string();
+        assert!(error.contains("RELAY_CONSOLE_URL, RELAY_ID, RELAY_PASS_KEYS missing") && !error.contains("s3cret"), "{error}");
+    }
+
+    #[test]
+    fn bad_private_values_are_refused_without_printing_them() {
+        let key = PRIVATE[3].1;
+        for (name, value) in [
+            ("RELAY_CONSOLE_URL", "http://s3cret.example.com"), ("RELAY_CONSOLE_URL", "s3cret"), ("RELAY_CONSOLE_URL", "https://u:s3cret@example.com"), ("RELAY_CONSOLE_URL", "https://example.com/?t=s3cret"),
+            ("RELAY_CONSOLE_TOKEN", "s3cret with spaces"), ("RELAY_ID", "s3cret"), ("RELAY_PASS_KEYS", "s3cret"), ("RELAY_PASS_KEYS", ","),
+            ("RELAY_PASS_KEYS", &format!("{key},s3cret")), ("RELAY_PASS_KEYS", &[key; 9].join(",")),
+        ] {
+            let pairs: Vec<_> = PRIVATE.into_iter().filter(|(other, _)| *other != name).chain([(name, value)]).collect();
+            let error = with(&pairs).err().unwrap();
+            assert!(error.to_string().contains(name), "{error}");
+            assert!(!format!("{error} {error:?}").contains("s3cret"), "{error}");
+        }
+        let two = format!(" {key} , {key},");
+        let pairs: Vec<_> = PRIVATE[..3].iter().copied().chain([("RELAY_PASS_KEYS", two.as_str())]).collect();
+        assert_eq!(with(&pairs).unwrap().private.unwrap().keys.len(), 2);
     }
 
     #[test]

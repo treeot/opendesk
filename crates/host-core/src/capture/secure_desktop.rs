@@ -15,14 +15,15 @@ use windows::Win32::Graphics::Gdi::{
     GetDeviceCaps, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
     HORZRES, SRCCOPY, VERTRES,
 };
-use windows::Win32::System::StationsAndDesktops::{
-    CloseDesktop, OpenInputDesktop, SetThreadDesktop, DESKTOP_READOBJECTS,
-};
 
 pub struct SecureDesktopCapturer {
     width: u16,
     height: u16,
     monitor: MonitorInfo,
+    /// Pixels of the last frame handed out, to skip unchanged captures.
+    last: Vec<u8>,
+    /// Reused capture buffer.
+    scratch: Vec<u8>,
 }
 
 impl SecureDesktopCapturer {
@@ -34,8 +35,8 @@ impl SecureDesktopCapturer {
         let width = unsafe { GetDeviceCaps(Some(dc), HORZRES) };
         let height = unsafe { GetDeviceCaps(Some(dc), VERTRES) };
         unsafe { ReleaseDC(None, dc) };
-        let width = u16::try_from(width).ok()?.min(u16::MAX);
-        let height = u16::try_from(height).ok()?.min(u16::MAX);
+        let width = u16::try_from(width).ok()?;
+        let height = u16::try_from(height).ok()?;
         (width > 0 && height > 0).then(|| Self {
             width,
             height,
@@ -47,10 +48,14 @@ impl SecureDesktopCapturer {
                 is_primary: true,
                 is_virtual: false,
             },
+            last: Vec::new(),
+            scratch: Vec::new(),
         })
     }
 
-    fn capture(&self) -> Option<RawFrame> {
+    /// Grabs the desktop; `None` on failure or when nothing changed since
+    /// the last frame (GDI has no change notification).
+    fn capture(&mut self) -> Option<RawFrame> {
         let width = i32::from(self.width);
         let height = i32::from(self.height);
         unsafe {
@@ -71,7 +76,8 @@ impl SecureDesktopCapturer {
             }
             let previous = SelectObject(memory, bitmap.into());
             let copied = BitBlt(memory, 0, 0, width, height, Some(source), 0, 0, SRCCOPY).is_ok();
-            let mut data = vec![0u8; usize::from(self.width) * usize::from(self.height) * 4];
+            let mut data = std::mem::take(&mut self.scratch);
+            data.resize(usize::from(self.width) * usize::from(self.height) * 4, 0);
             let mut info = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -101,10 +107,16 @@ impl SecureDesktopCapturer {
             let _ = DeleteObject(bitmap.into());
             let _ = DeleteDC(memory);
             ReleaseDC(None, source);
-            (copied && rows == height).then_some(RawFrame {
+            if !copied || rows != height {
+                self.scratch = data;
+                return None;
+            }
+            let (changed, spare) = keep_if_changed(&mut self.last, data);
+            self.scratch = spare;
+            changed.then(|| RawFrame {
                 width: self.width,
                 height: self.height,
-                data,
+                data: self.last.clone(),
                 format: PixelFormat::Bgra,
                 timestamp_us: 0,
             })
@@ -115,17 +127,37 @@ impl SecureDesktopCapturer {
     /// swaps the input desktop when a UAC prompt appears (to the secure
     /// desktop) and at the lock screen, so this must run before every frame:
     /// a thread left on the previous desktop captures a stale, frozen image.
-    /// No window or hook is ever created on the capture thread, so
-    /// `SetThreadDesktop` is free to switch it each time.
+    /// No window or hook is ever created on the capture thread, so it is
+    /// free to move.
     fn select_input_desktop(&self) -> bool {
-        unsafe {
-            let Ok(desktop) = OpenInputDesktop(Default::default(), false, DESKTOP_READOBJECTS) else {
-                return false;
-            };
-            let selected = SetThreadDesktop(desktop).is_ok();
-            let _ = CloseDesktop(desktop);
-            selected
-        }
+        crate::desktop::follow_here() != crate::desktop::Follow::Lost
+    }
+}
+
+/// Stores `capture` as `last` when it differs. Returns whether it did and
+/// the buffer left over for reuse.
+fn keep_if_changed(last: &mut Vec<u8>, capture: Vec<u8>) -> (bool, Vec<u8>) {
+    if *last == capture {
+        return (false, capture);
+    }
+    (true, std::mem::replace(last, capture))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::keep_if_changed;
+
+    #[test]
+    fn only_changed_captures_count_as_frames() {
+        let mut last = Vec::new();
+        let (changed, spare) = keep_if_changed(&mut last, vec![1, 2, 3]);
+        assert!(changed && spare.is_empty());
+        let (changed, spare) = keep_if_changed(&mut last, vec![1, 2, 3]);
+        assert!(!changed);
+        assert_eq!(spare, [1, 2, 3]);
+        let (changed, spare) = keep_if_changed(&mut last, vec![1, 2, 4]);
+        assert!(changed);
+        assert_eq!((spare.as_slice(), last.as_slice()), (&[1, 2, 3][..], &[1, 2, 4][..]));
     }
 }
 

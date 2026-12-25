@@ -57,6 +57,76 @@ The relay can also drop, delay, reorder, or replay traffic that the protocol
 or transport does not reject. It can deny service, and it sees metadata even
 when TLS is enabled at the edge.
 
+## Private relays
+
+A relay in [private mode](DEPLOYMENT.md#private-mode-optional) admits only
+devices with a pass from its management console. A pass is an Ed25519-signed
+statement naming the company, the device, its ID, the relay and an expiry
+time. The relay checks it before a device can register, connect, or ask who is
+online, pairs only devices of one company, and answers for another company's
+host as it would for one that is offline. So the ID a viewer reports there is
+the one its pass was issued for, not just its own claim. The relay tells the host
+that it checked. That is worth as much as the relay is trusted: the app has to
+decide whether the relay is one of its company's.
+
+A pass is a bearer token: whoever copies one can use it until it expires (two
+minutes of clock difference allowed), its device is revoked, or the device moves
+to another ID. The relay sees
+it, so a relay operator could use it on that relay, but not on another. It
+opens no session, since the host still asks for its password. Revocation
+arrives with the next sync, normally within a minute. While the relay can't
+reach the console it can't learn of new revocations, and a device revoked in that
+time can use its unexpired pass. The relay keeps the revocations it knows
+across a restart if `RELAY_STATE_FILE` is set; without it, or on its first
+start, it knows of none until the first sync.
+
+The console can open the browser viewer on a device through a link. The part
+after `#` holds the device's ID and name, the relays, and passes that last 5
+minutes and can only connect, not register a host. Browsers don't send that part
+to the web server. The page removes it from the address bar as soon as its script
+runs and never stores it, but until then a browser extension could read it, and
+the browser may have recorded the address it was asked to open. Anyone can write
+such a link, so the page shows the device's ID and the relays' host names, marks
+the name as unverified, and never connects until the device's password is
+entered. The password isn't sent to the relay or to whoever answers there; a
+false host can only check one guess at it per connection.
+
+The relay tells the console how many connections and sessions it has, and each
+company's number of sessions, connected time and relayed bytes. It doesn't send
+device IDs, network addresses or any session contents. Anyone in a company can
+ask its relays which of the company's devices are online and how long their
+round trip to a waiting device is, which hints at how far away it is; public
+relays don't measure or tell this. The relay holds only
+the console's public keys, so it can't create passes. The relay's own token
+lets its holder report usage and read the list of revoked devices and
+companies; the relay never logs it.
+
+## Devices managed by a company
+
+Joining a company in the app is optional and needs an enrollment code. An app
+that never joined doesn't contact a management console.
+
+The console receives the device's name, ID, computer name, operating system and
+app version, when it last checked in, who connected and when, failed sign-ins, the names and
+sizes of transferred files, and the names of recordings. It doesn't receive
+the screen, passwords, file contents, folder paths, chat or clipboard. The app
+leaves network addresses out of its reports, but the console and relay servers
+still see the address a device connects from.
+
+The console operator chooses the relays, who may connect and which permissions
+are off, so a joined device trusts them. A viewer still needs the device
+password. The company's list of allowed viewers is applied only to connections
+through its private relays, because an ID reported through any other relay is
+unverified.
+
+The device token is kept in the system credential store. Relay passes, which
+last a day at most, are saved so the device stays reachable after a restart. A joined device keeps the last policy while the console is
+unreachable, and refuses incoming connections if it has no readable policy.
+None of this protects against the computer's own user. The policy files are in
+that user's data folder, so someone signed in there can edit or delete them,
+even when the company doesn't allow leaving, and an administrator can replace
+the app. The console then shows the device as offline.
+
 ## What the TURN provider can see
 
 TURN is off unless the relay operator configures it

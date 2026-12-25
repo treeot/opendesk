@@ -145,7 +145,12 @@ impl VaapiEncoder {
                 return Err(VaapiError::new("av_buffer_ref(hw_frames) returned null"));
             }
 
-            let status = ffi::avcodec_open2(codec_ctx, codec, ptr::null_mut());
+            // async_depth 1: each packet comes out with its own frame instead
+            // of waiting for the next one. Old ffmpeg leaves it unused.
+            let mut options: *mut ffi::AVDictionary = ptr::null_mut();
+            ffi::av_dict_set(&mut options, c"async_depth".as_ptr(), c"1".as_ptr(), 0);
+            let status = ffi::avcodec_open2(codec_ctx, codec, &mut options);
+            ffi::av_dict_free(&mut options);
             if status < 0 {
                 return Err(VaapiError::code("avcodec_open2", status));
             }

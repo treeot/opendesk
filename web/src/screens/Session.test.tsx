@@ -37,6 +37,7 @@ function fakeControls() {
     secureAttention: vi.fn(),
     setMaxBitrate: vi.fn(),
     setTextReadability: vi.fn(),
+    setAudio: vi.fn(),
   } satisfies SessionControls;
   return { controls, sinks };
 }
@@ -121,6 +122,15 @@ describe("Session", () => {
     fireEvent.click(screen.getByRole("button", { name: "More" }));
     fireEvent.click(screen.getByRole("menuitemcheckbox", { name: /Text readability/ }));
     expect(controls.setTextReadability).toHaveBeenLastCalledWith(true);
+  });
+
+  it("tells the host sound is off at start and follows the toggle", () => {
+    const { controls } = renderSession();
+    expect(controls.setAudio).toHaveBeenLastCalledWith(false);
+    fireEvent.click(screen.getByRole("button", { name: "Sound" }));
+    expect(controls.setAudio).toHaveBeenLastCalledWith(true);
+    fireEvent.click(screen.getByRole("button", { name: "Sound" }));
+    expect(controls.setAudio).toHaveBeenLastCalledWith(false);
   });
 
   it("browses host folders, downloads without a second prompt and manages entries", () => {

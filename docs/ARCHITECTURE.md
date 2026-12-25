@@ -34,6 +34,16 @@ creates a short-lived Cloudflare TURN credential for each pairing and revokes
 it when the session ends. Setup is in
 [DEPLOYMENT.md](DEPLOYMENT.md#turn-optional).
 
+In [private mode](DEPLOYMENT.md#private-mode-optional) the relay serves only
+devices that show a pass signed by a management console (`protocol::pass`),
+pairs only devices of the same company, and syncs with the console once a
+minute: usage goes out, and revocations and limits come back. A company's host
+registers on all of its relays. Each relay pings the hosts waiting on it and
+puts the round trip in its presence answers; the viewer adds its own and
+connects through the relay with the shortest total (`host-core`'s
+`best_relay.rs`, `relays.ts` in the browser viewer). Relays never connect to
+each other.
+
 ### `crates/host-core`
 
 `host-core` handles session setup and transport selection. It completes
@@ -45,6 +55,13 @@ data from lossy media/input delivery.
 
 The host role controls ICE nomination. The viewer role accepts the nominated
 connection.
+
+### `crates/web-core` and `web/`
+
+The browser viewer. `web-core` is the viewer's side of a session (key exchange,
+sealing, retry rules) compiled to WebAssembly; `web/` is the page around it,
+which the site also serves at `/connect/`. A `#company=` link opens it on one
+device of a company, with the company's relays and a pass for each.
 
 ### `viewer/`
 

@@ -16,6 +16,8 @@ pub(crate) struct Metrics {
     turn_minted: AtomicU64,
     turn_failed: AtomicU64,
     turn_limited: AtomicU64,
+    console_synced: AtomicU64,
+    console_failed: AtomicU64,
     /// Keyed by (stage, reason). Both come from a fixed set of static strings,
     /// so the map stays small no matter what clients send.
     rejected: Mutex<BTreeMap<(&'static str, &'static str), u64>>,
@@ -39,6 +41,10 @@ impl Metrics {
 
     pub(crate) fn turn_limited(&self) { self.turn_limited.fetch_add(1, Ordering::Relaxed); }
 
+    pub(crate) fn console_synced(&self) { self.console_synced.fetch_add(1, Ordering::Relaxed); }
+
+    pub(crate) fn console_failed(&self) { self.console_failed.fetch_add(1, Ordering::Relaxed); }
+
     pub(crate) fn rejected(&self, stage: &'static str, reason: &'static str) {
         *self.rejected.lock().expect("metrics lock poisoned").entry((stage, reason)).or_default() += 1;
     }
@@ -50,8 +56,9 @@ impl Metrics {
     }
 
     /// The Prometheus text exposition, with the gauges the caller reads from
-    /// the connection limits and the registry.
-    pub(crate) fn render(&self, connections: usize, id_bindings: usize) -> String {
+    /// the connection limits and the registry. `private` adds what only a
+    /// private relay counts.
+    pub(crate) fn render(&self, connections: usize, id_bindings: usize, private: bool) -> String {
         let mut out = String::new();
         let mut metric = |name: &str, kind: &str, help: &str, value: u64| {
             let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {value}");
@@ -65,6 +72,10 @@ impl Metrics {
         metric("relay_turn_minted_total", "counter", "Pairings given TURN credentials.", self.turn_minted.load(Ordering::Relaxed));
         metric("relay_turn_failed_total", "counter", "Pairings without TURN because the TURN API failed or was recently failing.", self.turn_failed.load(Ordering::Relaxed));
         metric("relay_turn_limited_total", "counter", "Pairings without TURN because of the session cap or the per-IP limit.", self.turn_limited.load(Ordering::Relaxed));
+        if private {
+            metric("relay_console_syncs_total", "counter", "Successful syncs with the management console.", self.console_synced.load(Ordering::Relaxed));
+            metric("relay_console_sync_failures_total", "counter", "Failed attempts to sync with the management console.", self.console_failed.load(Ordering::Relaxed));
+        }
         let _ = writeln!(out, "# HELP relay_rejected_total Connections refused or dropped by the relay, by stage and reason.\n# TYPE relay_rejected_total counter");
         for ((stage, reason), count) in self.rejected.lock().expect("metrics lock poisoned").iter() {
             let _ = writeln!(out, "relay_rejected_total{{stage=\"{stage}\",reason=\"{reason}\"}} {count}");
@@ -90,7 +101,7 @@ mod tests {
         metrics.turn_failed();
         metrics.turn_failed();
         let session = metrics.session_started();
-        let text = metrics.render(3, 7);
+        let text = metrics.render(3, 7, false);
         for line in [
             "relay_connections 3",
             "relay_id_bindings 7",
@@ -108,6 +119,10 @@ mod tests {
             assert!(text.lines().any(|candidate| candidate == line), "missing {line:?} in:\n{text}");
         }
         drop(session);
-        assert!(metrics.render(0, 0).contains("relay_sessions 0\n"));
+        assert!(metrics.render(0, 0, false).contains("relay_sessions 0\n"));
+
+        assert!(!text.contains("console"), "public relays have no console");
+        metrics.console_synced();
+        assert!(metrics.render(0, 0, true).contains("relay_console_syncs_total 1\n"));
     }
 }

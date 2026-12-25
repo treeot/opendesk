@@ -6,6 +6,8 @@
  * caller simply plays no sound (no crash).
  */
 
+import { nextStart } from "../../../viewer/src/lib/audioSchedule";
+
 export interface AudioPlayer {
   /** Feed one Opus packet and its channel count. */
   push(payload: Uint8Array, channels: number): void;
@@ -20,7 +22,7 @@ export function makeAudioPlayer(): AudioPlayer | null {
     return null;
   }
 
-  const ctx = new AudioCtx({ sampleRate: 48_000 });
+  const ctx = new AudioCtx({ sampleRate: 48_000, latencyHint: "interactive" });
   let closed = false;
   let configured = false;
   let timestamp = 0;
@@ -42,9 +44,7 @@ export function makeAudioPlayer(): AudioPlayer | null {
         const source = ctx.createBufferSource();
         source.buffer = buffer;
         source.connect(ctx.destination);
-        const now = ctx.currentTime;
-        // A small lead absorbs jitter; if we fell behind, resync to now.
-        if (playHead < now) playHead = now + 0.03;
+        playHead = nextStart(playHead, ctx.currentTime);
         source.start(playHead);
         playHead += buffer.duration;
       } catch (error) {

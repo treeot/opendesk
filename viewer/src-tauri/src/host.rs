@@ -1,6 +1,9 @@
 //! Hosting: relay registration, pairing requests, and the host session loop.
 
 use super::*;
+use crate::company::{self, Origin};
+use futures_util::{stream::FuturesUnordered, StreamExt};
+use host_core::relay_client::Relay;
 
 /// The hosting slot is free only when no host thread is running and no
 /// `start_hosting` registration is in flight.
@@ -36,7 +39,8 @@ pub(crate) fn respond_to_request(
     always: bool,
 ) -> Result<(), String> {
     let mut state = state.lock();
-    if always && allow && peer_id != "unknown" {
+    // While the company decides who may connect, the user's list is unused.
+    if always && allow && peer_id != "unknown" && !state.company.manages_viewers() {
         state
             .config
             .add_allow(&peer_id)
@@ -72,20 +76,14 @@ pub(crate) fn host_session_params(s: &mut RuntimeState) -> HostSessionParams {
     // A keyring failure deliberately disables unattended approval for this
     // session and uses the normal manual-accept PAKE path; the problem is
     // shown to the user when the session starts.
-    #[cfg(windows)]
-    let check = if crate::windows_service::is_service_host_process() {
-        unattended::check_runtime_config(&s.config.config)
-    } else {
-        unattended::check_config(&s.config.config)
-    };
-    #[cfg(not(windows))]
     let check = unattended::check_config(&s.config.config);
     let unattended_enabled = check.ready();
     let twofa_enabled = unattended_enabled && s.config.config.unattended_twofa_enabled;
     // With unattended access on, accept its password and the rotating session
-    // password; otherwise the session password is the only one.
+    // password; otherwise the session password is the only one. Nobody sees
+    // the sign-in service's session password, so there it isn't accepted.
     let (password, session_password) = match check.password {
-        Some(unattended) => (unattended, Some(current_password(s))),
+        Some(unattended) => (unattended, (!windows_service::is_service_host()).then(|| current_password(s))),
         None => (current_password(s), None),
     };
     let allow_virtual_displays = s.config.config.allow_virtual_displays;
@@ -117,8 +115,8 @@ pub(crate) struct HostRegistration {
 
 /// The relays to try next: the saved list minus those that refused this
 /// device's ID, or the whole list again once every relay has refused it.
-pub(crate) fn relays_to_try(relays: &[String], refused: &[String]) -> Vec<String> {
-    let usable: Vec<String> = relays.iter().filter(|relay| !refused.contains(relay)).cloned().collect();
+pub(crate) fn relays_to_try(relays: &[Relay], refused: &[String]) -> Vec<Relay> {
+    let usable: Vec<Relay> = relays.iter().filter(|relay| !refused.contains(&relay.url)).cloned().collect();
     if usable.is_empty() { relays.to_vec() } else { usable }
 }
 
@@ -164,13 +162,171 @@ pub(crate) fn prune_identity_conflicts(app: &AppHandle, relays: Option<&[String]
     emit(app, "identity_conflicts", IdentityConflictsEvent { conflicts });
 }
 
+/// This host now waits on the company relay `url`.
+fn relay_up(app: &AppHandle, url: &str) {
+    let (first, changed) = {
+        let state = app.state::<AppState>();
+        let mut state = state.lock();
+        state.relays_failing.remove(url);
+        let first = state.relays_online.is_empty();
+        (first, state.relays_online.insert(url.to_owned()))
+    };
+    if first { emit_host_status(app, "online"); }
+    if changed { company::sync::emit_status(app); }
+}
+
+/// This host lost, or never reached, the company relay `url`, one of `all`.
+/// The user hears about it once none of them works.
+fn relay_down(app: &AppHandle, url: &str, all: usize, failure: &str) {
+    let (changed, unreachable) = {
+        let state = app.state::<AppState>();
+        let mut state = state.lock();
+        let changed = state.relays_online.remove(url);
+        let news = state.relays_failing.insert(url.to_owned());
+        (changed, news && state.relays_failing.len() >= all)
+    };
+    log::info!("not waiting on the company relay {url}: {failure}");
+    if changed { company::sync::emit_status(app); }
+    if unreachable {
+        emit(app, "error", ErrorEvent { message: registration_failure(failure) });
+        emit_host_status(app, "connecting");
+    }
+}
+
+/// Start over with which company relays work.
+fn reset_relays(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let mut state = state.lock();
+    state.relays_online.clear();
+    state.relays_failing.clear();
+}
+
+fn registration_failure(failure: &str) -> String {
+    host_core::relay_client::refusal_message(failure).map_or_else(|| format!("{failure}; retrying host registration"), str::to_owned)
+}
+
+/// What to do after `relay` refused this device's ID with `error`. Returns
+/// true if a new ID was picked, since nobody knows this one yet; otherwise the
+/// ID is kept and the conflict shown.
+fn id_refused(app: &AppHandle, relay: &str, id: &str, error: &str) -> bool {
+    let (replaced, registered_here) = {
+        let state = app.state::<AppState>();
+        let mut state = state.lock();
+        let registered_here = state.config.is_registered_on(relay);
+        (state.config.replace_colliding_id(), registered_here)
+    };
+    if let Some(id) = replaced {
+        log::info!("device ID was refused by the relay before it was ever used; switched to a new one");
+        emit(app, "identity_changed", IdentityChangedEvent { id });
+        company::sync::wake();
+        return true;
+    }
+    set_identity_conflict(app, relay, Some(identity_conflict(relay, id, host_core::relay_client::is_id_in_use(error), registered_here)));
+    false
+}
+
+/// How waiting on a company's relays ended.
+enum Waited {
+    Paired(Box<PairedHost>),
+    /// The ID or the relays changed.
+    StartOver,
+    /// This loop no longer owns the hosting slot.
+    Stopped,
+}
+
+/// Wait on the company relay `url`, one of `all`, renewing the registration
+/// and retrying until a viewer pairs there.
+async fn wait_on_relay(app: &AppHandle, registration: &HostRegistration, url: &str, all: usize, still_hosting: &impl Fn() -> bool) -> Waited {
+    use host_core::relay_client::{await_pairing, is_id_in_use, is_id_taken, is_pass_refused, refusal_retry_after, register_host, settle_registration, REGISTRATION_SETTLE};
+    let mut backoff = host_core::reconnect::HostRegistrationBackoff::new();
+    loop {
+        tokio::time::sleep(backoff.delay()).await;
+        if !still_hosting() { return Waited::Stopped; }
+        // Re-read each time: passes are replaced before they expire.
+        let relay = app.state::<AppState>().lock().company.relays(&registration.id).into_iter().flatten().find(|relay| relay.url == url);
+        let Some(relay) = relay else { return Waited::StartOver };
+        let failure = match register_host(std::slice::from_ref(&relay), &registration.id, &registration.token).await {
+            Err(error) => {
+                backoff.record_failure();
+                error
+            }
+            Ok((relay, mut ws)) => {
+                let parked_at = Instant::now();
+                match settle_registration(&mut ws, REGISTRATION_SETTLE).await {
+                    Err(error) => {
+                        if (is_id_taken(&error) || is_id_in_use(&error)) && id_refused(app, url, &registration.id, &error) { return Waited::StartOver; }
+                        if is_pass_refused(&error) { company::sync::request_new_passes(); }
+                        match refusal_retry_after(&error) {
+                            Some(wait) => backoff.record_refusal(wait),
+                            None => backoff.record_failure(),
+                        }
+                        error
+                    }
+                    Ok(early) => {
+                        app.state::<AppState>().lock().config.mark_registered_on(url);
+                        set_identity_conflict(app, url, None);
+                        relay_up(app, url);
+                        let paired = match early {
+                            Some(pairing) => Ok(pairing),
+                            None => await_pairing(&mut ws).await,
+                        };
+                        match paired {
+                            Ok(pairing) => {
+                                let origin = Origin { verified: relay.pass.is_some() && pairing.viewer_verified, relay: relay.url };
+                                return Waited::Paired(Box::new(PairedHost { ws, pairing, origin }));
+                            }
+                            Err(error) => {
+                                backoff.record_parked_then_closed(parked_at.elapsed());
+                                // It expired normally; renew it quietly.
+                                if backoff.consecutive_failures() == 0 { continue; }
+                                error
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        relay_down(app, url, all, &failure);
+    }
+}
+
+/// Wait on all of a company's `relays` until a viewer pairs on one, and leave
+/// the others. Viewers pick the relay with the shortest way to this host.
+async fn wait_on_relays(app: &AppHandle, registration: &HostRegistration, relays: &[Relay], still_hosting: &impl Fn() -> bool) -> Waited {
+    reset_relays(app);
+    let waited = {
+        let mut waiting: FuturesUnordered<_> = relays.iter().map(|relay| wait_on_relay(app, registration, &relay.url, relays.len(), still_hosting)).collect();
+        waiting.next().await.unwrap_or(Waited::StartOver)
+    };
+    reset_relays(app);
+    if let Waited::Paired(paired) = &waited {
+        app.state::<AppState>().lock().relays_online.insert(paired.origin.relay.clone());
+        company::sync::emit_status(app);
+    }
+    waited
+}
+
+/// A viewer that paired with this host, and the relay it came through.
+pub(crate) struct PairedHost {
+    ws: host_core::relay_client::RelayWebSocket,
+    pairing: host_core::relay_client::Pairing,
+    origin: Origin,
+}
+
+/// How long to wait for the company's passes before looking again. A sync
+/// that brings them ends the wait early.
+const PASS_WAIT: Duration = Duration::from_secs(5);
+/// Tell the user after this many of those waits.
+const PASS_WAITS_BEFORE_ERROR: u32 = 4;
+
 /// Connect to the relay, register, and wait for a viewer to pair, retrying
 /// with capped exponential backoff until a pairing arrives. Returns `None`
 /// once `still_hosting` reports that this loop no longer owns the hosting
 /// slot. Callers may also cancel by dropping the future (task abort or a
 /// `select!` on the host thread's stop signal).
 ///
-/// Registration uses the saved relay list in order (first that works wins),
+/// Registration uses the user's relay list in order (first that works wins),
+/// or all of the company's relays if it has any (see [`wait_on_relays`]),
 /// and starts over at once when [`notify_relays_changed`] reports a new list.
 /// A relay that refuses the ID is skipped while others are left: a new ID
 /// is picked if no relay has accepted this one yet, otherwise the ID is kept
@@ -186,15 +342,16 @@ pub(crate) async fn register_host_until_paired(
     app: &AppHandle,
     registration: &mut HostRegistration,
     still_hosting: impl Fn() -> bool,
-) -> Option<(host_core::relay_client::RelayWebSocket, host_core::relay_client::Pairing)> {
+) -> Option<PairedHost> {
     use host_core::relay_client::{
-        await_pairing, is_id_in_use, is_id_taken, refusal_message, refusal_retry_after, register_host, settle_registration,
+        await_pairing, is_id_in_use, is_id_taken, is_pass_refused, refusal_retry_after, register_host, settle_registration,
         REGISTRATION_SETTLE,
     };
     let mut backoff = host_core::reconnect::HostRegistrationBackoff::new();
     let mut online = false;
     // Relays that refused the ID during this loop.
     let mut refused: Vec<String> = Vec::new();
+    let mut pass_waits = 0u32;
     loop {
         // Created before the attempt so a change saved while connecting is
         // not missed (a Notified future counts from creation).
@@ -216,14 +373,54 @@ pub(crate) async fn register_host_until_paired(
         }
         // Re-read per attempt so a relay or identity change applies to the
         // next registration.
-        let relay_urls = {
+        let (relays, company_relays) = {
             let state = app.state::<AppState>();
             let state = state.lock();
             registration.id.clone_from(&state.config.config.id);
             registration.token.clone_from(&state.config.config.registration_token);
-            relays_to_try(&state.config.config.relay_urls, &refused)
+            let relays = state.company.relays_or(&state.config.config.relay_urls, &registration.id).map(|relays| relays_to_try(&relays, &refused));
+            (relays, state.company.relay_urls().is_some())
         };
-        let failure = match register_host(&relay_urls, &registration.id, &registration.token).await {
+        let relays = match relays {
+            Ok(relays) => relays,
+            // The company's relays need passes, and the first sync since
+            // the start or an ID change is still to come.
+            Err(waiting) => {
+                if online {
+                    emit_host_status(app, "connecting");
+                    online = false;
+                }
+                pass_waits += 1;
+                if pass_waits == PASS_WAITS_BEFORE_ERROR {
+                    emit(app, "error", ErrorEvent { message: format!("This device can't be reached yet. {waiting}") });
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(PASS_WAIT) => {}
+                    _ = &mut relay_change => {}
+                }
+                continue;
+            }
+        };
+        pass_waits = 0;
+        if company_relays {
+            let waited = tokio::select! {
+                waited = wait_on_relays(app, registration, &relays, &still_hosting) => waited,
+                _ = &mut relay_change => Waited::StartOver,
+            };
+            match waited {
+                Waited::Paired(paired) => return Some(*paired),
+                Waited::Stopped => return None,
+                Waited::StartOver => {
+                    reset_relays(app);
+                    emit_host_status(app, "connecting");
+                    online = false;
+                    backoff = host_core::reconnect::HostRegistrationBackoff::new();
+                    refused.clear();
+                    continue;
+                }
+            }
+        }
+        let failure = match register_host(&relays, &registration.id, &registration.token).await {
             Err(error) => {
                 backoff.record_failure();
                 error
@@ -242,35 +439,25 @@ pub(crate) async fn register_host_until_paired(
                 };
                 match settled {
                     Err(error) if is_id_taken(&error) || is_id_in_use(&error) => {
-                        let in_use = is_id_in_use(&error);
-                        let (replaced, registered_here) = {
-                            let state = app.state::<AppState>();
-                            let mut state = state.lock();
-                            let registered_here = state.config.is_registered_on(&relay);
-                            (state.config.replace_colliding_id(), registered_here)
-                        };
-                        if let Some(id) = replaced {
-                            // Nobody knows this ID yet, so just pick another.
-                            log::info!("device ID was refused by the relay before it was ever used; switched to a new one");
-                            emit(app, "identity_changed", IdentityChangedEvent { id });
-                            continue;
-                        }
-                        set_identity_conflict(app, &relay, Some(identity_conflict(&relay, &registration.id, in_use, registered_here)));
-                        if !refused.contains(&relay) {
-                            refused.push(relay);
+                        if id_refused(app, &relay.url, &registration.id, &error) { continue; }
+                        if !refused.contains(&relay.url) {
+                            refused.push(relay.url);
                         }
                         backoff.record_failure();
                         error
                     }
                     Err(error) => {
+                        if is_pass_refused(&error) {
+                            company::sync::request_new_passes();
+                        }
                         match refusal_retry_after(&error) {
                             // Try the other relays now; come back to this
                             // one only once its limit can have cleared.
                             Some(wait) => {
-                                if !refused.contains(&relay) {
-                                    refused.push(relay);
+                                if !refused.contains(&relay.url) {
+                                    refused.push(relay.url);
                                 }
-                                if relay_urls.iter().any(|url| !refused.contains(url)) {
+                                if relays.iter().any(|relay| !refused.contains(&relay.url)) {
                                     backoff.record_failure();
                                 } else {
                                     backoff.record_refusal(wait);
@@ -281,11 +468,8 @@ pub(crate) async fn register_host_until_paired(
                         error
                     }
                     Ok(early) => {
-                        {
-                            let state = app.state::<AppState>();
-                            state.lock().config.mark_registered_on(&relay);
-                        }
-                        set_identity_conflict(app, &relay, None);
+                        app.state::<AppState>().lock().config.mark_registered_on(&relay.url);
+                        set_identity_conflict(app, &relay.url, None);
                         if !online {
                             emit_host_status(app, "online");
                             online = true;
@@ -293,6 +477,7 @@ pub(crate) async fn register_host_until_paired(
                         let paired = match early {
                             Some(pairing) => Ok(pairing),
                             None => tokio::select! {
+                                biased;
                                 paired = await_pairing(&mut ws) => paired,
                                 _ = &mut relay_change => {
                                     log::info!("relay list or device ID changed; re-registering");
@@ -303,7 +488,10 @@ pub(crate) async fn register_host_until_paired(
                             },
                         };
                         match paired {
-                            Ok(pairing) => return Some((ws, pairing)),
+                            Ok(pairing) => {
+                                let origin = Origin { verified: relay.pass.is_some() && pairing.viewer_verified, relay: relay.url };
+                                return Some(PairedHost { ws, pairing, origin });
+                            }
                             Err(error) => {
                                 backoff.record_parked_then_closed(parked_at.elapsed());
                                 error
@@ -318,11 +506,7 @@ pub(crate) async fn register_host_until_paired(
             continue;
         }
         if online || backoff.consecutive_failures() == 1 {
-            let message = match refusal_message(&failure) {
-                Some(message) => message.to_owned(),
-                None => format!("{failure}; retrying host registration"),
-            };
-            emit(app, "error", ErrorEvent { message });
+            emit(app, "error", ErrorEvent { message: registration_failure(&failure) });
             emit_host_status(app, "connecting");
         }
         online = false;
@@ -333,13 +517,17 @@ pub(crate) async fn register_host_until_paired(
 /// when a relay has given the old ID to another device or a copy of this
 /// one is using it. Hosting re-registers under the new ID right away.
 #[tauri::command]
-pub(crate) fn reset_identity(app: AppHandle) -> String {
-    let id = app.state::<AppState>().lock().config.reset_identity();
+pub(crate) async fn reset_identity(app: AppHandle) -> Result<String, String> {
+    let next = app.state::<AppState>().lock().config.config.with_new_identity();
+    windows_service::push(&app, next.clone(), windows_service::NewSecrets::default()).await?;
+    let id = app.state::<AppState>().lock().config.reset_identity(&next);
     log::info!("device ID replaced at the user's request");
     prune_identity_conflicts(&app, None);
     emit(&app, "identity_changed", IdentityChangedEvent { id: id.clone() });
+    // Passes are issued for one ID, so a new one needs new passes.
+    company::sync::wake();
     notify_relays_changed();
-    id
+    Ok(id)
 }
 
 #[tauri::command]
@@ -351,26 +539,34 @@ pub(crate) fn get_identity_conflicts(state: tauri::State<'_, AppState>) -> Vec<I
 /// (stop_hosting/disconnect), `false` when the session ended on its own.
 pub(crate) async fn run_paired_host_session(
     app: &AppHandle,
-    ws: host_core::relay_client::RelayWebSocket,
-    pairing: host_core::relay_client::Pairing,
+    paired: PairedHost,
     params: HostSessionParams,
     stop_rx: &mut oneshot::Receiver<()>,
 ) -> HostSessionEnd {
-    let host_core::relay_client::Pairing { session: ice_session, peer_id, ice_servers } = pairing;
+    let PairedHost { ws, pairing, origin } = paired;
+    let host_core::relay_client::Pairing { session: ice_session, peer_id, ice_servers, .. } = pairing;
     let started_at = std::time::Instant::now();
     // Set once the viewer has passed the password (and 2FA) checks, which is
     // when host-core asks for approval.
     let authenticated = Arc::new(AtomicBool::new(false));
     let authenticated_flag = authenticated.clone();
     let HostSessionParams { password, session_password, unattended_enabled, twofa_enabled, totp_secret, unattended_problem, allow_virtual_displays } = params;
-    // Read before taking the state lock below; None unless recording is on.
-    let recording = host_recording::session_tap(app, &peer_id);
-    // Every session starts with all four viewer permissions enabled, and a
-    // fresh per-session disconnect signal distinct from the stop-hosting one.
-    let (gates, mut disconnect_rx, admission) = {
+    let verified = {
         let state = app.state::<AppState>();
         let mut state = state.lock();
-        state.viewer_permissions.reset();
+        state.hosted_verified = state.company.joined().then(|| state.company.vouches_for(&origin));
+        state.hosted_verified
+    };
+    // Read before taking the state lock below; None unless recording is on.
+    let recording = host_recording::session_tap(app, &peer_id, verified);
+    // Every session starts with all four viewer permissions enabled (minus
+    // what the company keeps off), and a
+    // fresh per-session disconnect signal distinct from the stop-hosting one.
+    let (gates, mut disconnect_rx, admission, known, label) = {
+        let state = app.state::<AppState>();
+        let mut state = state.lock();
+        state.start_viewer_permissions();
+        state.hosted = Some(HostedSession { peer_id: peer_id.clone(), origin: origin.clone() });
         // Drop any one-shot upload destination from a previous session, so a
         // stale viewer-chosen path can never redirect the next session's file.
         *lock_unpoisoned(&state.upload_dir) = None;
@@ -382,9 +578,12 @@ pub(crate) async fn run_paired_host_session(
         let audit: host_core::audit::AuditSink = Arc::new(move |mut event: AuditEvent| {
             event.peer_id.get_or_insert_with(|| audit_peer.clone());
             event.address.get_or_insert_with(|| audit_session.clone());
+            event.verified = verified;
             write_audit(&audit_app, &event);
         });
-        let (admission, idle_timeout) = access::session_policy(&state.config, &peer_id);
+        let (admission, idle_timeout) = access::session_policy(&state, &peer_id, &origin);
+        let label = state.company.verified_viewer(&peer_id, &origin).map(|viewer| viewer.label.clone());
+        let known = state.config.is_allowed(&peer_id) || label.is_some();
         let gates = host_core::roles::SessionGates {
             control: state.viewer_permissions.control.clone(),
             audio: state.viewer_permissions.audio.clone(),
@@ -396,9 +595,9 @@ pub(crate) async fn run_paired_host_session(
         };
         let (disconnect_tx, disconnect_rx) = oneshot::channel::<()>();
         state.disconnect_viewer = Some(disconnect_tx);
-        (gates, disconnect_rx, admission)
+        (gates, disconnect_rx, admission, known, label.filter(|label| !label.is_empty()))
     };
-    emit(app, "viewer_permissions", app.state::<AppState>().lock().viewer_permissions.snapshot());
+    emit(app, "viewer_permissions", app.state::<AppState>().lock().permissions_event());
     if let Some(problem) = unattended_problem {
         // This connection will need approval; say why before the prompt.
         emit(app, "error", ErrorEvent { message: problem });
@@ -406,8 +605,8 @@ pub(crate) async fn run_paired_host_session(
     // The viewer's peer ID comes from the relay's pairing message and is not
     // authenticated, so by default an allow-listed ID never skips approval;
     // the prompt only marks it as a known device. The host user can opt in to
-    // auto-accepting listed IDs, which still need the password.
-    let known = app.state::<AppState>().lock().config.is_allowed(&peer_id);
+    // auto-accepting listed IDs, which still need the password. A company can
+    // do the same for its own viewers, but only where its relay checked the ID.
     let auto_accept = admission == host_core::policy::Admission::AutoAccept;
     let remote_id = peer_id.clone();
     let audit_app = app.clone();
@@ -419,6 +618,7 @@ pub(crate) async fn run_paired_host_session(
         authenticated_flag.store(true, Ordering::Relaxed);
         let mut event = AuditEvent::new(audit_kind::SESSION_START, Some(audit_peer));
         event.address = Some(audit_address);
+        event.verified = verified;
         write_audit(&audit_app, &event);
         if unattended_enabled || auto_accept {
             emit_host_status(&approve_app, "in_session");
@@ -426,6 +626,8 @@ pub(crate) async fn run_paired_host_session(
             emit_activity(&approve_app, "session", format!("{} connected", peer_id));
             return true;
         }
+        // The sign-in service has nobody to ask.
+        if windows_service::is_service_host() { return false; }
         let (decision_tx, decision_rx) = oneshot::channel();
         // Install before emitting so the UI can never answer a
         // prompt whose sender is not yet in place.
@@ -439,10 +641,11 @@ pub(crate) async fn run_paired_host_session(
             let _ = rejected_tx.send(false);
             return false;
         }
+        let managed = approve_app.state::<AppState>().lock().company.manages_viewers();
         // A host started at sign-in may be hidden in the tray.
         startup::reveal_if_hidden(&approve_app);
         emit(&approve_app, "incoming_request", IncomingRequest {
-            peer_id: peer_id.clone(), fingerprint: "pending".into(), known,
+            peer_id: peer_id.clone(), fingerprint: "pending".into(), known, label, managed,
         });
         // host-core drops this wait when the viewer leaves or nobody answers
         // in time; the session_ended that follows closes the prompt.
@@ -484,12 +687,19 @@ pub(crate) async fn run_paired_host_session(
         _ = &mut disconnect_rx => { disconnected = true; None }
     };
     // This session is over, so its disconnect sender must not linger.
-    app.state::<AppState>().lock().disconnect_viewer = None;
+    let permissions = {
+        let state = app.state::<AppState>();
+        let mut state = state.lock();
+        state.disconnect_viewer = None;
+        state.viewer_permissions.clone()
+    };
     if result.is_none() {
         // The host user stopped or disconnected the viewer: tell it explicitly
         // so it ends cleanly instead of treating the close as a drop and
         // reconnecting. The session (and its writer) is still alive here.
-        send_host_bye(app).await;
+        end_for_viewer(&permissions, session, send_host_bye(app)).await;
+    } else {
+        drop(session);
     }
     if let Some(Err(error)) = &result {
         emit(app, "error", ErrorEvent { message: error.to_string() });
@@ -503,9 +713,17 @@ pub(crate) async fn run_paired_host_session(
     );
     emit_activity(app, "session", if disconnected { format!("{remote_id} disconnected by host") } else { "viewer disconnected".to_owned() });
     clear_data_channel(app);
+    {
+        // Only now: until the session was gone, these still applied to it.
+        let state = app.state::<AppState>();
+        let mut state = state.lock();
+        state.hosted = None;
+        state.viewer_permissions = ViewerPermissions::new();
+    }
     let dropped = streamed && matches!(result, Some(Err(_)));
     let mut event = AuditEvent::new(audit_kind::SESSION_END, Some(remote_id));
     event.duration_seconds = Some(started_at.elapsed().as_secs());
+    event.verified = verified;
     event.detail = Some(if authenticated.load(Ordering::Relaxed) { "authenticated" } else { "authentication failed" }.into());
     write_audit(app, &event);
     // A host-initiated disconnect keeps hosting: the loop re-registers.
@@ -527,6 +745,15 @@ fn display_notice(notice: host_core::roles::DisplayNotice) -> &'static str {
         DisplayNotice::ViewerAdded => "The viewer added a virtual display. It goes away when the session ends.",
         DisplayNotice::ViewerRemoved => "The viewer removed a virtual display.",
     }
+}
+
+/// End a session the host user no longer wants. The viewer may ignore the
+/// goodbye and keep sending while it is on its way, so nothing it sends counts
+/// from here on.
+async fn end_for_viewer<S>(permissions: &ViewerPermissions, session: S, goodbye: impl std::future::Future<Output = ()>) {
+    permissions.revoke();
+    goodbye.await;
+    drop(session);
 }
 
 /// Best-effort sealed `Control::Bye` on the active session's control channel.
@@ -556,6 +783,14 @@ impl Drop for HostThreadPanicGuard {
             return;
         }
         clear_data_channel(&self.app);
+        {
+            let state = self.app.state::<AppState>();
+            let mut state = state.lock();
+            state.viewer_permissions.revoke();
+            state.viewer_permissions = ViewerPermissions::new();
+            state.disconnect_viewer = None;
+            state.hosted = None;
+        }
         clear_own_host_thread(&self.app, &self.token);
         emit(&self.app, "error", ErrorEvent { message: "hosting stopped unexpectedly; start hosting again".into() });
         emit(&self.app, "session_ended", SessionEnded { reason: "host session failed".into() });
@@ -627,7 +862,7 @@ impl AuthBackoff {
 pub(crate) fn spawn_host_thread(
     app: AppHandle,
     mut registration: HostRegistration,
-    first: (host_core::relay_client::RelayWebSocket, host_core::relay_client::Pairing),
+    first: PairedHost,
     mut stop_rx: oneshot::Receiver<()>,
     token: Arc<()>,
 ) -> std::thread::JoinHandle<()> {
@@ -650,8 +885,7 @@ pub(crate) fn spawn_host_thread(
             let mut rotate_at: Option<tokio::time::Instant> = None;
             'hosting: loop {
                 let params = host_session_params(&mut app.state::<AppState>().lock());
-                let (ws, pairing) = next;
-                let ended = run_paired_host_session(&app, ws, pairing, params, &mut stop_rx).await;
+                let ended = run_paired_host_session(&app, next, params, &mut stop_rx).await;
                 let after = backoff.after_session(ended.authenticated, ended.dropped);
                 let delay = after.delay;
                 if after.rotate_password || rotate_at.is_some_and(|at| at <= tokio::time::Instant::now()) {
@@ -704,7 +938,7 @@ pub(crate) fn spawn_host_thread(
 
 #[tauri::command]
 pub(crate) fn start_hosting(state: tauri::State<'_, AppState>, app: AppHandle) -> Result<(), String> {
-    if !crate::windows_service::should_run_user_host(crate::windows_service::status().running) {
+    if !windows_service::may_host() {
         log::info!("hosted by the OpenDesk service; user host is standing down");
         emit_host_status(&app, "offline");
         return Ok(());
@@ -788,6 +1022,7 @@ pub(crate) fn clear_own_host_thread(app: &AppHandle, token: &Arc<()>) {
 }
 #[tauri::command]
 pub(crate) fn stop_hosting(state: tauri::State<'_, AppState>, app: AppHandle) {
+    windows_service::hosting_not_wanted();
     let (host_thread, pending_request, host_starting) = {
         let mut s = state.lock();
         (s.host_thread.take(), s.pending_request.take(), s.host_starting.take())
@@ -814,11 +1049,46 @@ mod tests {
 
     #[test]
     fn a_relay_that_refused_the_id_is_skipped_while_others_remain() {
-        let relays = urls(&["wss://a", "wss://b", "wss://c"]);
+        let all = urls(&["wss://a", "wss://b", "wss://c"]);
+        let relays = Relay::public_list(&all);
         assert_eq!(relays_to_try(&relays, &[]), relays);
-        assert_eq!(relays_to_try(&relays, &urls(&["wss://a"])), urls(&["wss://b", "wss://c"]));
+        assert_eq!(relays_to_try(&relays, &urls(&["wss://a"])), relays[1..]);
         // Every relay refused it: keep trying them all so the error stays visible.
-        assert_eq!(relays_to_try(&relays, &relays), relays);
+        assert_eq!(relays_to_try(&relays, &all), relays);
+    }
+
+    /// Regression: a viewer that ignored the goodbye could type into a host
+    /// that had blocked it, because the permissions were reset first.
+    #[tokio::test]
+    async fn an_ending_session_never_gets_its_permissions_back() {
+        for blocked_before in [true, false] {
+            let mut current = ViewerPermissions::new();
+            let session_flags = current.clone();
+            if blocked_before { session_flags.control.store(false, Ordering::Relaxed); }
+            let ending = Arc::new(AtomicBool::new(false));
+            let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let input = {
+                let (flags, ending, accepted) = (session_flags.clone(), ending.clone(), accepted.clone());
+                tokio::spawn(async move {
+                    loop {
+                        let on = [&flags.control, &flags.files, &flags.clipboard, &flags.forwarding].iter().any(|flag| flag.load(Ordering::Relaxed));
+                        if on && ending.load(Ordering::Relaxed) { accepted.fetch_add(1, Ordering::Relaxed); }
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                })
+            };
+            let goodbye = async {
+                ending.store(true, Ordering::Relaxed);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            };
+            end_for_viewer(&session_flags, (), goodbye).await;
+            current = ViewerPermissions::new();
+            // What the ended session still had queued runs late, with its own flags.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert_eq!(accepted.load(Ordering::Relaxed), 0);
+            assert!(current.snapshot().control && !session_flags.snapshot().control);
+            input.abort();
+        }
     }
 
     #[test]

@@ -43,6 +43,7 @@ export interface Viewer {
   stillHere(): Uint8Array | undefined;
   setMaxBitrate(bps: number): Uint8Array | undefined;
   textReadability(enabled: boolean): Uint8Array | undefined;
+  setAudio(on: boolean): Uint8Array | undefined;
   requestKeyframe(): Uint8Array | undefined;
   selectMonitor(id: number): Uint8Array | undefined;
   bye(): Uint8Array | undefined;
@@ -58,8 +59,15 @@ export interface Step {
 
 export interface Core {
   createViewer(password: string, authCode: string): Viewer;
-  connectFrame(target: string, viewerId: string): Uint8Array;
+  /** `pass` is for a company's private relay. */
+  connectFrame(target: string, viewerId: string, pass?: string): Uint8Array;
+  /** Asks one of a company's relays whether it has the device. */
+  findFrame(target: string, pass: string): Uint8Array;
+  /** Its answer: undefined if not, or its round trip to the device in ms, infinite if not measured yet. */
+  found(answer: Uint8Array, target: string): number | undefined;
   afterFailure(message: string, sessionStarted: boolean, attempt: number, outageMs: number): Step;
+  /** Whether the relay said it doesn't have the device. */
+  peerUnavailable(error: string): boolean;
   /** The host's reject code inside a rejection error, e.g. "2fa_required". */
   rejectionCode(error: string): string | undefined;
 }

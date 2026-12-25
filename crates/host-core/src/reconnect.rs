@@ -37,7 +37,8 @@ pub enum DisconnectReason {
     AuthFailure,
     /// The relay says the target ID is offline or already in a session.
     PeerUnavailable,
-    /// The relay refused the connect request (rate limit, busy, bad request).
+    /// The relay refused the connect request (rate limit, busy, bad request,
+    /// no valid pass).
     RelayRefused,
     /// The host hung up before confirming the key. beta.5 and older hosts do
     /// this on a wrong password; otherwise it is a drop like any other.
@@ -95,6 +96,19 @@ pub const RELAY_LIMITED_MESSAGE: &str = "The relay is limiting connections from 
 /// Viewer error text when the relay can't read the connect request.
 pub const RELAY_REFUSED_MESSAGE: &str = "The relay didn't accept the connection request. Check the ID, and update OpenDesk if it keeps happening.";
 
+/// Viewer error text when a company's relay got no pass.
+pub const PASS_REQUIRED_MESSAGE: &str = "That relay is private and only serves devices that joined its company. Join the company in Settings, or use another relay.";
+
+/// Viewer error text when an invite link leads to a company's relay that
+/// this device has no pass for.
+pub const COMPANY_ONLY_MESSAGE: &str = "That device can only be reached from inside its company. Join the same company in Settings, or ask for another way in.";
+
+/// Viewer error text when a company's relay turned the pass down.
+pub const PASS_INVALID_MESSAGE: &str = "The company relay didn't accept this device. Open Settings, Company and sync again. If it keeps happening, ask your administrator.";
+
+/// Viewer error text when the company has no session left in its plan.
+pub const ORG_LIMIT_MESSAGE: &str = "Your company has as many sessions open as its plan allows. Try again when one has ended.";
+
 /// Viewer error text for a relay refusing a `connect` with `code`, or `None`
 /// for codes this build doesn't know.
 pub fn connect_refusal_message(code: &str) -> Option<&'static str> {
@@ -103,6 +117,9 @@ pub fn connect_refusal_message(code: &str) -> Option<&'static str> {
         ERROR_PEER_UNAVAILABLE => Some(PEER_UNAVAILABLE_MESSAGE),
         ERROR_CONNECT_RATE | ERROR_RELAY_BUSY => Some(RELAY_LIMITED_MESSAGE),
         ERROR_INVALID_CONNECT | ERROR_INVALID_CONTROL => Some(RELAY_REFUSED_MESSAGE),
+        ERROR_PASS_REQUIRED => Some(PASS_REQUIRED_MESSAGE),
+        ERROR_PASS_INVALID => Some(PASS_INVALID_MESSAGE),
+        ERROR_ORG_LIMIT => Some(ORG_LIMIT_MESSAGE),
         _ => None,
     }
 }
@@ -178,7 +195,7 @@ pub fn classify_viewer_error(error: &str) -> DisconnectReason {
     if error == PEER_UNAVAILABLE_MESSAGE {
         return DisconnectReason::PeerUnavailable;
     }
-    if error == RELAY_LIMITED_MESSAGE || error == RELAY_REFUSED_MESSAGE {
+    if [RELAY_LIMITED_MESSAGE, RELAY_REFUSED_MESSAGE, PASS_REQUIRED_MESSAGE, COMPANY_ONLY_MESSAGE, PASS_INVALID_MESSAGE, ORG_LIMIT_MESSAGE].contains(&error) {
         return DisconnectReason::RelayRefused;
     }
     if error == KEY_NOT_CONFIRMED {

@@ -285,9 +285,12 @@ fn spawn_keepalive(sender: transport::reliable::ReliableSender, sealer: SharedSe
 }
 
 /// Best-effort sealed `Control::Bye` ending the session for the peer, bounded
-/// (~200 ms) like [`send_rejection`] so a stalled writer cannot hold up the
-/// caller. The short sleep lets the writer flush before it is torn down.
+/// (~300 ms) like [`send_rejection`] so a stalled writer cannot hold up the
+/// caller. Control overtakes queued data, so whatever was queued first (a
+/// last chat message or file chunk) is flushed before the Bye. The short
+/// sleep lets the writer flush before it is torn down.
 pub async fn send_bye(sender: &transport::reliable::ReliableSender, sealer: &SharedSealer) {
+    let _ = tokio::time::timeout(Duration::from_millis(100), sender.flush()).await;
     let sealed = seal_control(sealer, &Control::Bye { session: String::new() });
     let sent = tokio::time::timeout(Duration::from_millis(150), sender.send_frame(Tag::Control, &sealed)).await;
     if matches!(sent, Ok(Ok(()))) {
@@ -890,7 +893,13 @@ where
             session_password: false,
         });
     }
-    let audio_rx = audio::spawn_capture();
+    // Cleared when the viewer says it isn't playing audio (`SetAudio`).
+    // Capture only encodes while the viewer or a recording needs the frames.
+    let viewer_audio = Arc::new(AtomicBool::new(true));
+    let audio_rx = {
+        let (allowed, wanted, recording) = (Arc::clone(&gates.audio), Arc::clone(&viewer_audio), gates.recording.is_some());
+        audio::spawn_capture(move || allowed.load(Ordering::Relaxed) && (recording || wanted.load(Ordering::Relaxed)))
+    };
 
     // Capture and encode run on their own thread, so a slow encode never
     // stalls control, keepalives, audio or input. It publishes the input
@@ -924,16 +933,17 @@ where
     // (privacy, restart, virtual displays, secure attention), not just input.
     let control_gate = Arc::clone(&gates.control);
     let mut input_forwarder = AbortOnDrop(tokio::spawn(forward_input(transport_rx, opener, inject_tx, gates.control, activity.clone())));
-    let mut media = AbortOnDrop(tokio::spawn(send_media(transport_tx, sealer, audio_rx, Arc::clone(&video.units), aux_rx, gates.audio, gates.recording)));
+    let mut media = AbortOnDrop(tokio::spawn(send_media(transport_tx, sealer, audio_rx, Arc::clone(&video.units), aux_rx, gates.audio, Arc::clone(&viewer_audio), gates.recording)));
     // The viewer keepalives on the relay socket even when media is direct, so
     // silence there means the viewer is gone (a direct transport may never
     // report a dead peer on its own).
     let mut peer_deadline = tokio::time::Instant::now() + timings.dead_peer;
     // The host's cursor shape, so the viewer can draw a matching pointer.
-    let mut cursor_rx = spawn_cursor_watch();
+    // Watched only once the viewer says it draws it (`CursorSupport`).
+    let mut cursor_rx: Option<mpsc::Receiver<Control>> = None;
     loop {
         tokio::select! {
-            Some(cursor) = cursor_rx.recv() => {
+            Some(cursor) = async { cursor_rx.as_mut()?.recv().await }, if cursor_rx.is_some() => {
                 let _ = sender.send_frame(Tag::Control, &seal_control(&control_sealer, &cursor)).await;
             },
             _ = tokio::time::sleep_until(peer_deadline) => {
@@ -1026,16 +1036,24 @@ where
                         video.send(VideoCommand::SetCodec(if hevc { encode::Codec::Hevc } else { encode::Codec::H264 }));
                     }
                     Some(Control::TextReadability { enabled }) => video.send(VideoCommand::TextReadability(enabled)),
+                    Some(Control::CursorSupport) => {
+                        if cursor_rx.is_none() { cursor_rx = Some(spawn_cursor_watch()); }
+                    }
                     Some(Control::RequestSecureAttention) => {
                         use crate::audit::kind::SECURE_ATTENTION;
                         if !control_gate.load(Ordering::Relaxed) {
                             log::debug!("ignoring secure attention request: control is off");
                             audit(audit_sink.as_ref(), SECURE_ATTENTION, "blocked: control is off");
-                        } else if let Err(error) = crate::secure_attention::deliver() {
-                            log::debug!("ignoring secure attention request: {error}");
-                            audit(audit_sink.as_ref(), SECURE_ATTENTION, format!("failed: {error}"));
                         } else {
-                            audit(audit_sink.as_ref(), SECURE_ATTENTION, "sent");
+                            // Windows can take a moment to answer.
+                            let audit_sink = audit_sink.clone();
+                            tokio::task::spawn_blocking(move || match crate::secure_attention::deliver() {
+                                Ok(()) => audit(audit_sink.as_ref(), SECURE_ATTENTION, "sent"),
+                                Err(error) => {
+                                    log::warn!("Ctrl+Alt+Del was not sent: {error}");
+                                    audit(audit_sink.as_ref(), SECURE_ATTENTION, format!("failed: {error}"));
+                                }
+                            });
                         }
                     }
                     // Turning privacy on is a control action (it can lock the host
@@ -1124,6 +1142,7 @@ where
                         let _ = sender.send_frame(Tag::Control, &seal_control(&control_sealer, &Control::Pong { sent_us })).await;
                     }
                     Some(Control::StillHere) => activity.touch(),
+                    Some(Control::SetAudio { on }) => viewer_audio.store(on, Ordering::Relaxed),
                     _ => {}
                 }
             },
@@ -1182,22 +1201,16 @@ const CURSOR_POLL: Duration = Duration::from_millis(66);
 /// Reports the host's cursor whenever its shape changes, until the receiver
 /// is dropped. Runs on its own thread because the first read on macOS can
 /// block for seconds, which would hold up control messages and keepalives.
+/// PNG encoding happens here too, off the session loop.
 fn spawn_cursor_watch() -> mpsc::Receiver<Control> {
     let (tx, rx) = mpsc::channel(1);
     let watch = move || {
-        // u64::MAX stands for "hidden"; None for nothing sent yet.
-        let mut last: Option<u64> = None;
+        // One feed per session, so the viewer's shape cache starts empty too.
+        let mut feed = crate::cursor::CursorFeed::new();
         while !tx.is_closed() {
-            let (fingerprint, message) = match crate::cursor::sample() {
-                crate::cursor::CursorSample::Visible(image) => (
-                    Some(crate::cursor::fingerprint(&image)),
-                    Control::CursorShape { width: image.width, height: image.height, hot_x: image.hot_x, hot_y: image.hot_y, rgba: image.rgba },
-                ),
-                crate::cursor::CursorSample::Hidden => (Some(u64::MAX), Control::CursorHidden),
-                crate::cursor::CursorSample::Unavailable => (None, Control::CursorHidden),
-            };
-            if fingerprint.is_some() && fingerprint != last {
-                last = fingerprint;
+            #[cfg(target_os = "windows")]
+            crate::desktop::follow_here();
+            if let Some(message) = feed.next(crate::cursor::sample(), std::time::Instant::now()) {
                 if tx.blocking_send(message).is_err() { return; }
             }
             std::thread::sleep(CURSOR_POLL);
@@ -1213,6 +1226,7 @@ fn spawn_cursor_watch() -> mpsc::Receiver<Control> {
 /// the video pipeline stops. Audio goes first; a video frame is only taken
 /// from the encoder once the transport has room for it, so on a slow link
 /// the encoder skips captures rather than queueing stale frames.
+#[allow(clippy::too_many_arguments)]
 async fn send_media(
     mut transport_tx: Box<dyn TransportSender>,
     mut sealer: Sealer,
@@ -1220,6 +1234,7 @@ async fn send_media(
     units: Arc<UnitSlot>,
     mut aux_rx: mpsc::Receiver<(u32, Vec<u8>)>,
     audio_allowed: Arc<AtomicBool>,
+    viewer_audio: Arc<AtomicBool>,
     recording: Option<crate::recording::RecordingTap>,
 ) -> SessionResult<()> {
     let mut video_ready = false;
@@ -1231,6 +1246,8 @@ async fn send_media(
                 // host audio reaches the viewer while the gate is off.
                 if !audio_allowed.load(Ordering::Relaxed) { continue; }
                 if let Some(tap) = &recording { tap.audio(&audio_frame); }
+                // The viewer isn't playing audio; the recording still gets it.
+                if !viewer_audio.load(Ordering::Relaxed) { continue; }
                 let sealed = sealer.seal(&[Tag::Audio as u8], &audio_frame.to_bytes());
                 let _ = transport_tx.send(Tag::Audio, &sealed).await;
             },
@@ -1438,6 +1455,7 @@ where
                 self.capture = capture;
             }
             self.frame = frame;
+            self.keyframes.frame_changed();
         }
         // A codec switch with no size change rebuilds here (a size change above
         // already rebuilt with the desired codec and cleared the flag).
@@ -1447,8 +1465,7 @@ where
             if let Some(bitrate) = &mut self.bitrate { bitrate.encoder_replaced(); }
         }
         let now = Instant::now();
-        let keyframe_interval = if self.text_readability { Duration::from_secs(2) } else { stream::PERIODIC_KEYFRAME_INTERVAL };
-        if self.keyframes.due_after(now, keyframe_interval) {
+        if self.keyframes.due(now) {
             self.encoder.force_intra_frame();
         }
         if let Some(bitrate) = &mut self.bitrate { bitrate.update(&mut self.encoder, self.frame.width, self.frame.height); }
@@ -1557,9 +1574,9 @@ struct VideoLink<'a> {
 
 /// Body of the encode thread: encode each new capture as soon as it arrives
 /// and the transport has taken the previous access unit; on a static screen
-/// repeat the last frame slowly. While capture restarts the last frame
-/// keeps going out; the session hears of display changes and of capture
-/// that could not be restored.
+/// repeat the last frame a few times slowly, then send nothing until the
+/// next capture. The session hears of display changes and of capture that
+/// could not be restored.
 fn run_video_thread<C, E, F>(
     mut capturer: C,
     encoder_factory: F,
@@ -1597,6 +1614,8 @@ fn run_video_thread<C, E, F>(
     }
     let VideoLink { commands, units, events, capture_restore } = link;
     let mut last_encode: Option<Instant> = None;
+    // Refinement repeats left for the current static frame.
+    let mut repeats_left = stream::STATIC_REPEATS;
     let mut awaited = AwaitedDisplay::default();
     loop {
         loop {
@@ -1632,14 +1651,19 @@ fn run_video_thread<C, E, F>(
             SlotSpace::Full => continue,
             SlotSpace::Closed => return,
         }
-        let wait = stream::capture_wait(last_encode.map(|at| at.elapsed()), VIDEO_POLL);
+        // Wait out a minimum encode interval before taking a frame, so the
+        // last change before a pause is still encoded.
+        let hold = stream::interval_remaining(last_encode.map(|at| at.elapsed()), video.encode_interval());
+        if !hold.is_zero() {
+            std::thread::sleep(hold.min(VIDEO_POLL));
+            continue;
+        }
+        let wait = stream::capture_wait(last_encode.map(|at| at.elapsed()), repeats_left, VIDEO_POLL);
         let fresh = if wait.is_zero() { capturer.next_frame() } else { capturer.wait_frame(wait) };
-        if video.encode_interval() > Duration::ZERO && last_encode.is_some_and(|at| at.elapsed() < video.encode_interval()) {
+        if !stream::encode_due(fresh.is_some(), video.keyframe_due(), last_encode.map(|at| at.elapsed()), repeats_left) {
             continue;
         }
-        if !stream::encode_due(fresh.is_some(), video.keyframe_due(), last_encode.map(|at| at.elapsed())) {
-            continue;
-        }
+        repeats_left = if fresh.is_some() { stream::STATIC_REPEATS } else { repeats_left.saturating_sub(1) };
         match video.next(fresh) {
             Ok(Some(unit)) => units.put(unit),
             Ok(None) => {}
@@ -2249,6 +2273,7 @@ async fn run_viewer_media_loop_with_control(
                         | Control::IdleWarning { .. }
                         | Control::SessionRecording { .. }
                         | Control::InputSupport { .. }
+                        | Control::CursorShape { .. } | Control::CursorHidden | Control::CursorImage { .. } | Control::CursorRef { .. }
                         | Control::KeyboardModeSupport) => {
                         if let Some(sink) = &monitor_sink { let _ = sink.send(plaintext).await; }
                     }
@@ -2366,6 +2391,8 @@ fn report_input_unavailable() {
 /// thread-affine Enigo handle is created and used on one OS thread.
 fn default_injector() -> Box<dyn InputInjector> {
     match EnigoInjector::new() {
+        #[cfg(target_os = "windows")]
+        Some(injector) if crate::windows_service::helper_active() => Box::new(crate::desktop::FollowingInjector::new(injector, crate::desktop::InputDesktop::new())),
         Some(injector) => Box::new(injector),
         None => {
             report_input_unavailable();
@@ -3138,6 +3165,37 @@ mod tests {
         let plaintext = Opener::new(host_control_recv).open(&[Tag::Control as u8], &body).unwrap();
         assert_eq!(Control::from_bytes(&plaintext), Some(Control::RequestKeyframe));
         viewer.abort();
+    }
+
+    #[tokio::test]
+    async fn viewer_forwards_cursor_messages_to_the_ui() {
+        let shared = [32u8; 32];
+        let (viewer_send, viewer_recv) = derive_keys(&shared, false);
+        let (viewer_conn, host_conn) = pipe();
+        let (viewer_tx, viewer_rx) = DirectTransport::new(Arc::new(viewer_conn)).into_split();
+        let (frame_sink, _frames) = mpsc::channel(8);
+        let (_input_tx, input_rx) = mpsc::channel(1);
+        let (control_tx, control_rx) = mpsc::channel(8);
+        let (_rejected_tx, rejected_rx) = mpsc::channel(1);
+        let (monitor_sink, mut ui) = mpsc::channel(8);
+        let viewer = tokio::spawn(run_viewer_media_loop_with_control(
+            viewer_tx, viewer_rx, frame_sink, input_rx, Sealer::new(viewer_send), Opener::new(viewer_recv),
+            control_rx, rejected_rx, Some(monitor_sink), None, None, None, DEAD_PEER_TIMEOUT,
+        ));
+        let messages = [
+            Control::CursorImage { id: 1, width: 1, height: 1, hot_x: 0, hot_y: 0, png: "AA==".into() },
+            Control::CursorRef { id: 1 },
+            Control::CursorHidden,
+        ];
+        for message in &messages {
+            control_tx.send(message.to_bytes()).await.unwrap();
+        }
+        for message in messages {
+            let body = timeout(Duration::from_secs(1), ui.recv()).await.unwrap().unwrap();
+            assert_eq!(Control::from_bytes(&body), Some(message));
+        }
+        viewer.abort();
+        drop(host_conn);
     }
 
     /// A viewer media loop whose control frames are read raw on the host

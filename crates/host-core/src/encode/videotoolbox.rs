@@ -454,6 +454,10 @@ fn sample_to_annex_b(sample: &CMSampleBuffer) -> Option<EncodedFrame> {
     let (sets, length_size, codec) = parameter_sets(&format)?;
     let mut body = Vec::with_capacity(len + 16);
     let keyframe = avcc_to_annex_b(&avcc, length_size, codec, &mut body)?;
+    // Nothing left after dropping filler: same as a dropped frame.
+    if body.is_empty() {
+        return None;
+    }
     if !keyframe {
         return Some(EncodedFrame {
             data: body,

@@ -3,6 +3,7 @@
 //! ends. TURN is a bonus: every failure here means the pairing goes ahead
 //! without it.
 
+use crate::https::{self, HttpsClient, WarnGate};
 use crate::metrics::Metrics;
 use crate::ratemap::RateMap;
 use crate::registry::rate_key;
@@ -10,9 +11,6 @@ use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Bytes;
 use hyper::header::{HeaderValue, AUTHORIZATION, CONTENT_TYPE, USER_AGENT};
 use hyper::{Method, Request, StatusCode};
-use hyper_rustls::HttpsConnector;
-use hyper_util::client::legacy::{connect::HttpConnector, Client};
-use hyper_util::rt::{TokioExecutor, TokioTimer};
 use protocol::control::IceServer;
 use serde::Deserialize;
 use std::net::IpAddr;
@@ -37,8 +35,6 @@ const MAX_RESPONSE: usize = 16 * 1024;
 const MAX_URLS: usize = 4;
 const MAX_URL_LEN: usize = 256;
 const MAX_CREDENTIAL_LEN: usize = 512;
-/// At most one warning of each kind per interval.
-const WARN_EVERY: Duration = Duration::from_secs(60);
 
 #[derive(Clone)]
 pub(crate) struct TurnConfig {
@@ -175,23 +171,8 @@ impl Health {
     }
 }
 
-#[derive(Default)]
-struct WarnGate(Mutex<(Option<Instant>, u64)>);
-
-impl WarnGate {
-    fn warn(&self, message: impl FnOnce() -> String) {
-        let now = Instant::now();
-        let mut state = self.0.lock().expect("warning lock poisoned");
-        if state.0.is_some_and(|last| now.duration_since(last) < WARN_EVERY) { state.1 += 1; return; }
-        let suppressed = std::mem::take(&mut state.1);
-        state.0 = Some(now);
-        drop(state);
-        log::warn!("{} suppressed={suppressed}", message());
-    }
-}
-
 struct Api {
-    client: Client<HttpsConnector<HttpConnector>, Full<Bytes>>,
+    client: HttpsClient,
     keys_url: String,
     authorization: HeaderValue,
     mint_body: Bytes,
@@ -200,15 +181,11 @@ struct Api {
 
 impl Api {
     fn new(config: TurnConfig) -> Self {
-        let connector = hyper_rustls::HttpsConnectorBuilder::new()
-            .with_provider_and_webpki_roots(rustls::crypto::ring::default_provider())
-            .expect("ring supports the default TLS versions");
-        // Plain HTTP only for a test's mock server.
-        let connector = if config.api_base.starts_with("http://") { connector.https_or_http() } else { connector.https_only() };
         let mut authorization = HeaderValue::try_from(format!("Bearer {}", config.token)).expect("token was validated as visible ASCII");
         authorization.set_sensitive(true);
         Self {
-            client: Client::builder(TokioExecutor::new()).pool_timer(TokioTimer::new()).pool_idle_timeout(Duration::from_secs(30)).build(connector.enable_http1().build()),
+            // Plain HTTP only for a test's mock server.
+            client: https::client(config.api_base.starts_with("http://")),
             keys_url: format!("{}/v1/turn/keys/{}/credentials", config.api_base, config.key_id),
             authorization,
             mint_body: serde_json::json!({ "ttl": config.ttl_secs }).to_string().into(),
@@ -222,11 +199,7 @@ impl Api {
             .header(CONTENT_TYPE, "application/json")
             .header(USER_AGENT, concat!("relay/", env!("CARGO_PKG_VERSION")))
             .body(Full::new(body)).map_err(|_| "could not build the request".to_owned())?;
-        // The error names the failing step, never the URL or headers.
-        self.client.request(request).await.map_err(|error| match std::error::Error::source(&error) {
-            Some(source) => format!("{error}: {source}"),
-            None => error.to_string(),
-        })
+        self.client.request(request).await.map_err(https::describe)
     }
 
     async fn mint(&self) -> Result<(IceServer, String), String> {

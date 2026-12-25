@@ -235,6 +235,12 @@ impl Viewer {
         self.session.text_readability(enabled)
     }
 
+    /// Whether sound plays here; off tells the host to stop sending audio.
+    #[wasm_bindgen(js_name = setAudio)]
+    pub fn set_audio(&mut self, on: bool) -> Option<Vec<u8>> {
+        self.session.set_audio(on)
+    }
+
     #[wasm_bindgen(js_name = requestKeyframe)]
     pub fn request_keyframe(&mut self) -> Option<Vec<u8>> {
         self.session.request_keyframe()
@@ -250,9 +256,30 @@ impl Viewer {
     }
 }
 
+/// Asks one of a company's relays whether it has `target`.
+#[wasm_bindgen(js_name = findFrame)]
+pub fn find_frame(target: &str, pass: String) -> Vec<u8> {
+    crate::find_frame(target, pass)
+}
+
+/// The relay's answer: `undefined` if it doesn't have `target`, or else its
+/// round trip to `target` in milliseconds, infinite if not measured yet.
+#[wasm_bindgen]
+pub fn found(answer: &[u8], target: &str) -> Option<f64> {
+    crate::found(answer, target).map(|ms| ms.map_or(f64::INFINITY, f64::from))
+}
+
+/// `pass` may be left out; only private relays need one.
 #[wasm_bindgen(js_name = connectFrame)]
-pub fn connect_frame(target: &str, viewer_id: &str) -> Result<Vec<u8>, JsError> {
-    crate::connect_frame(target, viewer_id).map_err(|error| JsError::new(&error))
+pub fn connect_frame(target: &str, viewer_id: &str, pass: Option<String>) -> Result<Vec<u8>, JsError> {
+    crate::connect_frame(target, viewer_id, pass).map_err(|error| JsError::new(&error))
+}
+
+/// Whether `error` is the relay saying it doesn't have the device, so that
+/// another of the company's relays may.
+#[wasm_bindgen(js_name = peerUnavailable)]
+pub fn peer_unavailable(error: &str) -> bool {
+    reconnect::classify_viewer_error(error) == reconnect::DisconnectReason::PeerUnavailable
 }
 
 /// The host's reject code inside a session-rejection error, e.g. "2fa_required".

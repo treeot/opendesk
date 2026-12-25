@@ -188,6 +188,13 @@ pub(crate) async fn set_text_readability(state: tauri::State<'_, AppState>, enab
     send_control(&state, Control::TextReadability { enabled }).await
 }
 
+/// Tell the host this viewer draws its cursor shape. Sent once the UI listens,
+/// on each live session; hosts send no cursor messages otherwise.
+#[tauri::command]
+pub(crate) async fn set_cursor_support(state: tauri::State<'_, AppState>) -> Result<(), String> {
+    send_control(&state, Control::CursorSupport).await
+}
+
 /// Answer the host's idle warning: someone is still here.
 #[tauri::command]
 pub(crate) async fn stay_connected(state: tauri::State<'_, AppState>) -> Result<(), String> {
@@ -217,7 +224,12 @@ pub(crate) fn list_forwards(app: AppHandle) -> Vec<(u16, u16)> {
 /// right now. Used by the address book's status dots.
 #[tauri::command]
 pub(crate) async fn get_presence(state: tauri::State<'_, AppState>, ids: Vec<String>) -> Result<Vec<String>, String> {
-    let relays = { state.lock().config.config.relay_urls.clone() };
+    let relays = {
+        let state = state.lock();
+        state.company.relays_or(&state.config.config.relay_urls, &state.config.config.id)
+    };
+    // Not known yet, which the UI shows like offline.
+    let Ok(relays) = relays else { return Ok(Vec::new()) };
     host_core::relay_client::query_presence(&relays, &ids).await
 }
 
@@ -228,7 +240,10 @@ pub(crate) fn connect(
     target_id: String,
     password: String,
     auth_code: Option<String>,
+    link_relay: Option<String>,
 ) -> Result<(), String> {
+    // Only for this connection, never saved.
+    let link_relay = link_relay.filter(|relay| crate::company::check_relay_url(relay).is_ok());
     if target_id.len() != 9 || !target_id.bytes().all(|b| b.is_ascii_digit()) {
         return Err("target ID must be 9 digits".into());
     }
@@ -240,7 +255,10 @@ pub(crate) fn connect(
     let password = if password.is_empty() {
         match crate::unattended::read_contact_password(&crate::unattended::Keyring, &target_id) {
             crate::unattended::Lookup::Found(saved) => saved,
-            crate::unattended::Lookup::Missing => return Err("Enter the device password.".into()),
+            crate::unattended::Lookup::Missing => {
+                remember_company_password(&app, &target_id, false);
+                return Err("Enter the device password.".into());
+            }
             crate::unattended::Lookup::Unavailable(message) => return Err(message),
         }
     } else {
@@ -296,8 +314,11 @@ pub(crate) fn connect(
                 let password = password.clone();
                 let auth_code = auth_code.clone();
                 let attempt_result = async {
+            // The company's relays and passes change; the user's own list
+            // stays as it was when this connection began.
+            let relays = task_app.state::<AppState>().lock().company.relays_or(&relay_urls, &viewer_id)?;
             let host_core::relay_client::HostConnection { ws, session, ice_servers } =
-                host_core::relay_client::connect_to_host(&relay_urls, &target, &viewer_id).await?;
+                host_core::relay_client::connect_from_link(&relays, link_relay.as_deref(), &target, &viewer_id).await?;
             let (frame_tx, mut frame_rx) = mpsc::channel::<Vec<u8>>(VIDEO_QUEUE_DEPTH);
             let (input_tx, input_rx) = mpsc::channel::<Vec<u8>>(256);
             let (monitor_tx, mut monitor_rx) = mpsc::channel::<Vec<u8>>(16);
@@ -355,6 +376,7 @@ pub(crate) fn connect(
             let monitor_restart = Arc::clone(&restart_expected);
             let monitor_target = target.clone();
             let _monitor_task = AbortOnDrop::new(tauri::async_runtime::spawn(async move {
+                let mut cursors = CursorCache::default();
                 while let Some(body) = monitor_rx.recv().await {
                     match Control::from_bytes(&body) {
                         Some(Control::MonitorList { monitors }) => emit(&monitor_app, "monitor_list", MonitorListEvent { monitors }),
@@ -376,6 +398,12 @@ pub(crate) fn connect(
                         Some(Control::SessionRecording { on }) => emit(&monitor_app, "session_recording", SessionRecordingEvent { on }),
                         Some(Control::CursorShape { width, height, hot_x, hot_y, rgba }) => emit(&monitor_app, "cursor_shape", CursorShapeEvent { width, height, hot_x, hot_y, rgba: b64(&rgba) }),
                         Some(Control::CursorHidden) => emit(&monitor_app, "cursor_hidden", ()),
+                        Some(Control::CursorImage { id, width, height, hot_x, hot_y, png }) => {
+                            if let Some(event) = cursors.image(id, (width, height), hot_x, hot_y, &png) { emit(&monitor_app, "cursor_url", event); }
+                        }
+                        Some(Control::CursorRef { id }) => {
+                            if let Some(event) = cursors.get(id) { emit(&monitor_app, "cursor_url", event); }
+                        }
                         Some(Control::IdleWarning { seconds }) => emit(&monitor_app, "idle_warning", crate::access::IdleWarningEvent { seconds }),
                         // Passed on whole: the UI reads the flags it knows.
                         Some(support @ Control::InputSupport { .. }) => emit(&monitor_app, "input_support", support),
@@ -568,10 +596,21 @@ pub(crate) fn connect(
     }
     Ok(())
 }
+/// Takes the encoded event as the raw IPC body. Async, so input stays off the
+/// main thread that also delivers video frames.
 #[tauri::command]
-pub(crate) fn send_input(state: tauri::State<'_, AppState>, bytes: Vec<u8>) -> Result<(), String> {
+pub(crate) async fn send_input(state: tauri::State<'_, AppState>, request: tauri::ipc::Request<'_>) -> Result<(), String> {
+    let bytes = raw_input(request.body())?;
     let sender = state.lock().viewer_input.clone();
     enqueue_input(sender, bytes)
+}
+
+/// The input bytes of a `send_input` body, which must be raw.
+pub(crate) fn raw_input(body: &tauri::ipc::InvokeBody) -> Result<Vec<u8>, String> {
+    match body {
+        tauri::ipc::InvokeBody::Raw(bytes) => Ok(bytes.clone()),
+        tauri::ipc::InvokeBody::Json(_) => Err("send_input expects raw bytes".into()),
+    }
 }
 
 #[tauri::command]
@@ -606,7 +645,7 @@ pub(crate) async fn send_secure_attention(state: tauri::State<'_, AppState>) -> 
     send_control(&state, Control::RequestSecureAttention).await
 }
 
-async fn send_control(state: &tauri::State<'_, AppState>, control: Control) -> Result<(), String> {
+pub(crate) async fn send_control(state: &tauri::State<'_, AppState>, control: Control) -> Result<(), String> {
     let (sender, sealer) = { let state = state.lock(); (state.control_sender.clone(), state.control_sealer.clone()) };
     let sender = sender.ok_or_else(|| "no active viewer session".to_owned())?;
     let sealer = sealer.ok_or_else(|| "control channel is not ready".to_owned())?;

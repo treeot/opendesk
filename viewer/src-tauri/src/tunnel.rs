@@ -134,6 +134,17 @@ fn relay(manager: &Arc<TunnelManager>, channel: Channel, id: u64, socket: TcpStr
     );
 }
 
+/// Host: close every open stream and tell the viewer.
+pub(crate) fn close_streams(manager: &Arc<TunnelManager>) {
+    let closed: Vec<u64> = lock_unpoisoned(&manager.streams).drain().map(|(id, _)| id).collect();
+    let Some(channel) = manager.channel() else { return };
+    tauri::async_runtime::spawn(async move {
+        for id in closed {
+            if !send(&channel, TunnelMsg::Close { id }).await { break; }
+        }
+    });
+}
+
 /// Handle one inbound tunnel frame. `is_host` and `forwarding` gate who may open
 /// a stream and whether the host dials at all.
 pub(crate) fn handle(manager: &Arc<TunnelManager>, is_host: bool, forwarding: &Arc<AtomicBool>, message: TunnelMsg) {
@@ -147,10 +158,17 @@ pub(crate) fn handle(manager: &Arc<TunnelManager>, is_host: bool, forwarding: &A
                 return;
             }
             let manager = Arc::clone(manager);
+            let forwarding = Arc::clone(forwarding);
             tokio::spawn(async move {
                 match TcpStream::connect(("127.0.0.1", port)).await {
                     Ok(socket) => {
                         relay(&manager, channel.clone(), id, socket);
+                        // It may have been turned off while connecting.
+                        if !forwarding.load(Ordering::Relaxed) {
+                            lock_unpoisoned(&manager.streams).remove(&id);
+                            let _ = send(&channel, TunnelMsg::OpenErr { id, reason: "forwarding is off".into() }).await;
+                            return;
+                        }
                         let _ = send(&channel, TunnelMsg::OpenOk { id }).await;
                     }
                     Err(error) => {

@@ -22,9 +22,11 @@ export interface IdentityConflict { relay: string; kind: "taken" | "in_use"; mes
 export interface AppConfig { relay_url: string; relay_urls: string[]; recent_ids: string[]; clipboard_sync: boolean; allow_virtual_displays: boolean; recordings_max_bytes?: number; record_incoming_sessions?: boolean }
 /** `ready` means the keyring answered and connections skip approval; `problem` says why not when it is on. */
 export interface UnattendedStatus { enabled: boolean; has_password: boolean; twofa_enabled: boolean; ready: boolean; problem: string | null }
-export interface WindowsServiceStatus { supported: boolean; installed: boolean; running: boolean }
+/** `needs_update` says why the service should be set up again; null when it is up to date. `ctrl_alt_del_blocked`: a policy on this computer keeps it from sending Ctrl+Alt+Del. */
+export interface WindowsServiceStatus { supported: boolean; installed: boolean; running: boolean; needs_update: string | null; ctrl_alt_del_blocked?: boolean }
 export interface PermissionStatus { screen_recording: boolean; accessibility: boolean }
-export interface IncomingRequest { peer_id: string; fingerprint: string; known: boolean }
+/** `label` is the company's name for the viewer, sent only when the company's relay checked the ID; `managed` means the company decides who may connect. */
+export interface IncomingRequest { peer_id: string; fingerprint: string; known: boolean; label?: string; managed?: boolean }
 export interface SessionStarted { role: "host" | "viewer"; remote_id: string }
 export interface SessionEnded { reason: string }
 export interface ErrorEvent { message: string }
@@ -52,8 +54,9 @@ export type LinkPath = "direct" | "turn" | "relay";
 /** `loss_pct` is packet loss on the UDP paths; older builds and the relay don't report it. */
 export interface LinkStats { path: LinkPath; rtt_ms: number | null; loss_pct?: number | null }
 /** Host-enforced capabilities for the connected viewer; all default to enabled and reset each session. */
-export interface ViewerPermissions { control: boolean; files: boolean; clipboard: boolean; audio: boolean; forwarding: boolean }
-export type Capability = keyof ViewerPermissions;
+export type Capability = "control" | "files" | "clipboard" | "audio" | "forwarding";
+/** `locked` are the ones the company (`managed_by`) keeps off. */
+export type ViewerPermissions = Record<Capability, boolean> & { locked?: Capability[]; managed_by?: string };
 /** One line in the host's session activity log; `at` is Unix milliseconds. */
 export interface Activity { at: number; kind: string; detail: string }
 /** How the host uses its allowed IDs: only mark them in the prompt, accept them without the prompt, or refuse every other ID. */
@@ -69,6 +72,18 @@ export const getIdleTimeout = () => invoke<number>("get_idle_timeout");
 export const setIdleTimeout = (minutes: number) => invoke<void>("set_idle_timeout", { minutes });
 /** Answer the host's idle warning so it keeps the session. */
 export const stayConnected = () => invoke<void>("stay_connected");
+/** What the company decides for this device; null leaves it to the user. */
+export interface CompanyPolicy { viewers: "anyone" | "company"; skip_prompt: boolean; allow_control: boolean | null; allow_files: boolean | null; allow_clipboard: boolean | null; allow_audio: boolean | null; allow_forwarding: boolean | null; record_sessions: boolean | null; idle_timeout_minutes: number | null; allowed_hours: HoursSchedule | null; prevent_leave: boolean }
+/** A company device this one may connect to. */
+export interface CompanyDevice { peer_id: string; name: string; group: string; os: string; online: boolean }
+/** `last_sync_at` is Unix seconds. `unreachable` says why nobody can connect to this device, `error` why the last sync failed. `policy` is null until the first sync. `relays_online` are the addresses of the company relays this device can be reached on now; `saved_passwords` are the IDs of company devices with a remembered password. */
+export interface CompanyStatus { joined: boolean; org_name: string; console_url: string; device_name: string; group: string; plan_active: boolean; last_sync_at: number | null; error: string | null; needs_rejoin: boolean; can_leave: boolean; unreachable: string | null; policy: CompanyPolicy | null; relays: { url: string; region: string }[]; allowed_viewers: { peer_id: string; label: string }[]; directory: CompanyDevice[]; unsent_events: number; relays_online: string[]; saved_passwords: string[] }
+export const getCompanyStatus = () => invoke<CompanyStatus>("get_company_status");
+export const suggestedDeviceName = () => invoke<string>("suggested_device_name");
+export const joinCompany = (consoleUrl: string, code: string, deviceName: string) => invoke<CompanyStatus>("join_company", { consoleUrl, code, deviceName });
+export const syncCompanyNow = () => invoke<CompanyStatus>("sync_company_now");
+/** Resolves to something the user should still do, or null. */
+export const leaveCompany = () => invoke<string | null>("leave_company");
 export interface AuditEvent { at: number; event: string; peer_id: string | null; address: string | null; detail: string | null; duration_seconds: number | null; filename: string | null; size_bytes: number | null; path?: string | null }
 export const getAuditEvents = () => invoke<AuditEvent[]>("get_audit_events");
 
@@ -131,10 +146,12 @@ export const closeKeepsRunning = () => invoke<boolean>("close_keeps_running");
 export const quitApp = () => invoke<void>("quit_app");
 export const startHosting = () => invoke<void>("start_hosting");
 export const stopHosting = () => invoke<void>("stop_hosting");
-export const connect = (target_id: string, password: string, auth_code?: string) => invoke<void>("connect", auth_code ? { targetId: target_id, password, authCode: auth_code } : { targetId: target_id, password });
+/** `link_relay` is the relay an invite link names; it is used for this connection only. */
+export const connect = (target_id: string, password: string, auth_code?: string, link_relay?: string) => invoke<void>("connect", { targetId: target_id, password, ...(auth_code ? { authCode: auth_code } : {}), ...(link_relay ? { linkRelay: link_relay } : {}) });
 export const sendAuthCode = (code: string) => invoke<void>("send_auth_code", { code });
 export const disconnect = () => invoke<void>("disconnect");
-export const sendInput = (bytes: Uint8Array) => invoke<void>("send_input", { bytes: Array.from(bytes) });
+/** The encoded event goes as the raw IPC body: no JSON number array. */
+export const sendInput = (bytes: Uint8Array) => invoke<void>("send_input", bytes);
 export const selectMonitor = (id: number) => invoke<void>("select_monitor", { id });
 /** Cap the stream bitrate at `bps`, or 0 for the host's automatic behavior. */
 export const setMaxBitrate = (bps: number) => invoke<void>("set_max_bitrate", { bps });
@@ -270,14 +287,21 @@ const on = <T>(event: string, handler: (payload: T) => void): Promise<UnlistenFn
 
 /** A native menu item was chosen; the payload is the item's id (see menu.rs). */
 export const onMenuAction = (handler: (action: string) => void) => on<string>("menu", handler);
-/** A device ID delivered by an opendesk:// invite link while the app runs. */
-export const onDeepLink = (handler: (id: string) => void) => on<string>("deep-link", handler);
-/** Claim a device ID from an invite link that opened the app (cold start). */
-export const takeDeepLink = () => invoke<string | null>("take_deep_link");
+/** The device an opendesk:// invite link names, and the relay to reach it on. */
+export interface DeepLink { id: string; relay: string | null }
+/** An invite link opened while the app runs. */
+export const onDeepLink = (handler: (link: DeepLink) => void) => on<DeepLink>("deep-link", handler);
+/** Claim the invite link that opened the app (cold start). */
+export const takeDeepLink = () => invoke<DeepLink | null>("take_deep_link");
 /** The host's cursor image; `rgba` is base64 of straight-alpha RGBA pixels. */
 export interface CursorShape { width: number; height: number; hot_x: number; hot_y: number; rgba: string }
 export const onCursorShape = (handler: (payload: CursorShape) => void) => on<CursorShape>("cursor_shape", handler);
 export const onCursorHidden = (handler: () => void) => on<void>("cursor_hidden", handler);
+/** The host's cursor as a ready PNG `data:` URL (newer hosts, cached per session). */
+export interface CursorUrl { url: string; hot_x: number; hot_y: number }
+export const onCursorUrl = (handler: (payload: CursorUrl) => void) => on<CursorUrl>("cursor_url", handler);
+/** Ask the host to send its cursor shape; it sends none otherwise. */
+export const setCursorSupport = () => invoke<void>("set_cursor_support");
 /** Enable/disable the macOS Session menu and reflect clipboard/recording state. */
 export const setSessionMenu = (active: boolean, clipboardSync: boolean, recording: boolean) => invoke<void>("set_session_menu", { active, clipboardSync, recording });
 /** Hosting presence only; an outgoing session reports through onViewerStatus. */
@@ -371,5 +395,9 @@ export const onContactMac = (handler: (payload: { id: string; mac: string }) => 
 export const onIdentityConflicts = (handler: (payload: { conflicts: IdentityConflict[] }) => void) => on("identity_conflicts", handler);
 /** Host-enforced viewer permissions changed; keeps the control panel in sync. */
 export const onViewerPermissions = (handler: (payload: ViewerPermissions) => void) => on("viewer_permissions", handler);
+/** The Windows sign-in service was started, stopped or changed, here or elsewhere. */
+export const onWindowsServiceStatus = (handler: (payload: WindowsServiceStatus) => void) => on("windows_service_status", handler);
+/** This device's company or its settings changed. */
+export const onCompanyStatus = (handler: (payload: CompanyStatus) => void) => on("company_status", handler);
 /** A new line for the host's session activity log. */
 export const onActivity = (handler: (payload: Activity) => void) => on("activity", handler);

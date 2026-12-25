@@ -3,6 +3,7 @@
  * and the desktop viewer's reconnect loop. Decisions (crypto, retry rules,
  * error wording) come from web-core; this file only moves bytes and time.
  */
+import { rankRelays } from "./relays";
 import type { BrowseSignal, Core, FileSignal, HostFeature, MonitorInfo, Viewer } from "./types";
 
 export type ConnectionStatus =
@@ -14,8 +15,15 @@ export type ConnectionStatus =
   | "streaming"
   | "reconnecting";
 
+export interface RelayOption {
+  url: string;
+  /** Admission to a company's private relay. */
+  pass?: string;
+}
+
 export interface ConnectionTarget {
-  relay: string;
+  /** At least one. Several are a company's: the best way to the device is tried first, then the others. */
+  relays: RelayOption[];
   target: string;
   viewerId: string;
   password: string;
@@ -52,6 +60,8 @@ export interface ConnectionHandlers {
 export interface Socket {
   binaryType: BinaryType;
   readonly readyState: number;
+  /** Bytes queued but not yet sent; fakes may leave it out. */
+  readonly bufferedAmount?: number;
   onopen: ((event: Event) => void) | null;
   onmessage: ((event: MessageEvent) => void) | null;
   onclose: ((event: CloseEvent) => void) | null;
@@ -73,20 +83,45 @@ const OPEN = 1;
  * dead-peer limit, so every incoming message also runs them.
  */
 const TICK_MS = 1000;
+/**
+ * Data frames (file chunks, listings) wait while the socket already holds
+ * this much, so input and control never sit behind a file upload.
+ */
+export const DATA_BUFFER_LIMIT = 128 * 1024;
+/** How soon held Data frames are retried when no message arrives first. */
+const DATA_RETRY_MS = 20;
+/** protocol::frame::Tag::Data. It has its own sealer, so it may fall behind other tags. */
+const TAG_DATA = 0x13;
 /** How often to measure the relay round trip once the session is live. */
 export const PING_MS = 2000;
+/** How long one of a company's relays gets to answer before it counts as unreachable. */
+export const RELAY_ANSWER_MS = 10_000;
 
 export class Connection {
   private viewer: Viewer | null = null;
   private socket: Socket | null = null;
   private ticker: ReturnType<typeof setInterval> | undefined;
   private retry: ReturnType<typeof setTimeout> | undefined;
+  private unanswered: ReturnType<typeof setTimeout> | undefined;
   private stopped = false;
   private sessionStarted = false;
   private mediaReceived = false;
   private attempt = 0;
   private outageStart: number | null = null;
   private lastPing = -Infinity;
+  // Data frames held back while the socket buffer is full, oldest first.
+  private dataQueue: Uint8Array[] = [];
+  private dataTimer: ReturnType<typeof setTimeout> | undefined;
+  /** The target's relays as indexes, in the order to try them. */
+  private order: number[];
+  /** The relay in use, as an index into `order`. */
+  private relay = 0;
+  /** Set while asking the relays for the device. */
+  private stopRanking: (() => void) | undefined;
+  /** Relays in a row that did not have the device or could not be reached. */
+  private passedOver = 0;
+  /** What to report if none of them has it. */
+  private notFound: string | null = null;
   private readonly openSocket: (url: string) => Socket;
   private readonly now: () => number;
 
@@ -97,22 +132,41 @@ export class Connection {
   ) {
     this.openSocket = env.openSocket ?? ((url) => new WebSocket(url));
     this.now = env.now ?? (() => performance.now());
+    this.order = target.relays.map((_, index) => index);
   }
 
   start() {
-    this.connect();
+    this.round();
   }
 
-  private connect() {
+  /** Try the relays, best first. */
+  private round() {
     if (this.stopped) return;
     this.retry = undefined;
     this.mediaReceived = false;
     this.handlers.status(this.attempt > 0 ? "reconnecting" : "connecting");
-    const { relay, target, viewerId, password, authCode } = this.target;
+    const { relays, target } = this.target;
+    if (relays.length === 1) {
+      this.connect();
+      return;
+    }
+    this.stopRanking = rankRelays(relays, target, { core: this.env.core, openSocket: this.openSocket, now: this.now }, (order) => {
+      this.stopRanking = undefined;
+      this.order = order;
+      this.relay = 0;
+      this.connect();
+    });
+  }
+
+  private connect() {
+    if (this.stopped) return;
+    this.mediaReceived = false;
+    const { relays, target, viewerId, password, authCode } = this.target;
+    const { url: relay, pass } = relays[this.order[this.relay]];
     let frame: Uint8Array<ArrayBuffer>;
     let socket: Socket;
     try {
-      frame = this.env.core.connectFrame(target, viewerId) as Uint8Array<ArrayBuffer>;
+      frame = this.env.core.connectFrame(target, viewerId, pass) as Uint8Array<ArrayBuffer>;
       socket = this.openSocket(relay);
     } catch (error) {
       this.finish(error instanceof Error ? error.message : String(error));
@@ -122,6 +176,9 @@ export class Connection {
     this.viewer = viewer;
     this.socket = socket;
     let opened = false;
+    let answered = false;
+    const unreachable = () => this.failed(`could not reach the relay at ${relay}`, true);
+    if (pass !== undefined) this.unanswered = setTimeout(unreachable, RELAY_ANSWER_MS);
     socket.binaryType = "arraybuffer";
     socket.onopen = () => {
       opened = true;
@@ -129,19 +186,22 @@ export class Connection {
     };
     socket.onmessage = (event) => {
       if (this.socket !== socket || !(event.data instanceof ArrayBuffer)) return;
+      answered = true;
+      clearTimeout(this.unanswered);
       const now = this.now();
       viewer.receive(new Uint8Array(event.data), now);
       // The host sends at least a keepalive every 15 s, so this keeps ours
       // going while the interval below is throttled.
       viewer.tick(now);
       this.drain();
+      this.pumpData();
     };
     // An error is always followed by a close.
     socket.onerror = () => {};
     socket.onclose = () => {
       if (this.socket !== socket) return;
-      if (!opened) {
-        this.failed(`could not reach the relay at ${relay}`);
+      if (!opened || (pass !== undefined && !answered)) {
+        unreachable();
         return;
       }
       viewer.closed();
@@ -211,11 +271,33 @@ export class Connection {
   }
 
   private send(bytes: Uint8Array | undefined) {
-    if (bytes && this.socket?.readyState === OPEN) this.socket.send(bytes as Uint8Array<ArrayBuffer>);
+    const socket = this.socket;
+    if (!bytes || socket?.readyState !== OPEN) return;
+    if (bytes[0] === TAG_DATA && (this.dataQueue.length > 0 || (socket.bufferedAmount ?? 0) > DATA_BUFFER_LIMIT)) {
+      this.dataQueue.push(bytes);
+      this.dataTimer ??= setTimeout(() => this.pumpData(), DATA_RETRY_MS);
+      return;
+    }
+    socket.send(bytes as Uint8Array<ArrayBuffer>);
+  }
+
+  /** Send held Data frames while the socket buffer has room. */
+  private pumpData() {
+    clearTimeout(this.dataTimer);
+    this.dataTimer = undefined;
+    const socket = this.socket;
+    if (!socket || socket.readyState !== OPEN) {
+      this.dataQueue = [];
+      return;
+    }
+    while (this.dataQueue.length > 0 && (socket.bufferedAmount ?? 0) <= DATA_BUFFER_LIMIT) {
+      socket.send(this.dataQueue.shift() as Uint8Array<ArrayBuffer>);
+    }
+    if (this.dataQueue.length > 0) this.dataTimer = setTimeout(() => this.pumpData(), DATA_RETRY_MS);
   }
 
   /** The current attempt failed with `message`: retry or give up, like the desktop viewer. */
-  private failed(message: string) {
+  private failed(message: string, unreachable = false) {
     this.teardown();
     if (this.stopped) return;
     // A 2FA rejection ends the attempt and asks the viewer for a code through
@@ -232,6 +314,21 @@ export class Connection {
     }
     const now = this.now();
     this.outageStart ??= now;
+    const unavailable = this.env.core.peerUnavailable(message);
+    if (unreachable || unavailable) {
+      // "It's offline" says more than "that relay is down".
+      if (unavailable) this.notFound = message;
+      const { length } = this.target.relays;
+      this.relay = (this.relay + 1) % length;
+      this.passedOver += 1;
+      if (this.passedOver < length) {
+        this.connect();
+        return;
+      }
+      message = this.notFound ?? message;
+    }
+    this.passedOver = 0;
+    this.notFound = null;
     const step = this.env.core.afterFailure(message, this.sessionStarted, this.attempt, now - this.outageStart);
     const { retry, delayMs, message: text } = step;
     step.free();
@@ -242,12 +339,18 @@ export class Connection {
     console.info(text);
     this.attempt += 1;
     this.handlers.status("reconnecting");
-    this.retry = setTimeout(() => this.connect(), delayMs);
+    this.retry = setTimeout(() => this.round(), delayMs);
   }
 
   private teardown() {
     clearInterval(this.ticker);
     this.ticker = undefined;
+    clearTimeout(this.dataTimer);
+    this.dataTimer = undefined;
+    this.dataQueue = [];
+    clearTimeout(this.unanswered);
+    this.stopRanking?.();
+    this.stopRanking = undefined;
     const socket = this.socket;
     this.socket = null;
     if (socket && socket.readyState <= OPEN) socket.close(1000);
@@ -357,5 +460,10 @@ export class Connection {
 
   setTextReadability(enabled: boolean) {
     this.send(this.viewer?.textReadability(enabled));
+  }
+
+  /** Tell the host whether sound plays here; off stops its audio. */
+  setAudio(on: boolean) {
+    this.send(this.viewer?.setAudio(on));
   }
 }

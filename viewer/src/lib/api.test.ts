@@ -29,8 +29,9 @@ describe("api invoke payload keys (camelCase contract)", () => {
   });
 
   it("sendInput passes raw bytes to the backend", async () => {
-    await api.sendInput(new Uint8Array([1, 2, 255]));
-    expect(invoke).toHaveBeenCalledWith("send_input", { bytes: [1, 2, 255] });
+    const bytes = new Uint8Array([1, 2, 255]);
+    await api.sendInput(bytes);
+    expect(invoke).toHaveBeenLastCalledWith("send_input", bytes);
   });
 
   it("appendRecording sends the chunk as base64", async () => {

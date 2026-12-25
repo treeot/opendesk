@@ -73,14 +73,14 @@ impl RelaySender {
 #[async_trait::async_trait]
 impl TransportSender for RelaySender {
     async fn send(&mut self, tag: Tag, sealed: &[u8]) -> Result<(), TransportError> {
-        if tag != Tag::Video {
+        if !matches!(tag, Tag::Video | Tag::VideoAux) {
             return self.sender.send_frame(tag, sealed).await;
         }
         let permit = match self.video_permit.take() {
             Some(permit) => permit,
             None => self.sender.video_permit().await?,
         };
-        self.sender.send_video(permit, sealed).await
+        self.sender.send_video_as(permit, tag, sealed).await
     }
 
     async fn ready_for_video(&mut self) {

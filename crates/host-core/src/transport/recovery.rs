@@ -12,8 +12,13 @@
 //! the receiver delivers messages in id order, asks for missing fragments
 //! (NACK) and gives a message up only after a few unanswered retries, so
 //! the decoder sees one in-order stream instead of a gap per lost datagram.
+//! Audio does not wait behind video: it is delivered as soon as it is
+//! complete when everything still pending before it is video. Everything else
+//! (input above all, where a lost key down must not land after its key up)
+//! keeps strict order.
 
 use super::feedback::{NackRange, MAX_NACK_RANGES, WHOLE_MESSAGE};
+use protocol::Tag;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -143,6 +148,12 @@ struct Slot {
     /// Payload and bookkeeping bytes, for the memory bound.
     bytes: usize,
     complete: Option<Vec<u8>>,
+    /// The frame tag, known once fragment 0 arrived.
+    tag: Option<u8>,
+    /// Already handed out ahead of order; `complete` is then an empty marker.
+    delivered: bool,
+    /// A later video message started, so this one's tail was sent already.
+    tail_lost: Option<Instant>,
 }
 
 impl Slot {
@@ -158,6 +169,9 @@ impl Slot {
             last_activity: now,
             bytes: 64,
             complete: None,
+            tag: None,
+            delivered: false,
+            tail_lost: None,
         }
     }
 
@@ -182,6 +196,9 @@ impl Slot {
         let index = usize::from(fragment.index);
         if self.fragments[index].is_some() {
             return None;
+        }
+        if index == 0 {
+            self.tag = fragment.payload.first().copied();
         }
         self.fragments[index] = Some(fragment.payload.into());
         self.bytes += fragment.payload.len();
@@ -238,8 +255,10 @@ impl Slot {
             }
             return;
         }
-        let limit = if now.duration_since(self.last_activity) >= TAIL_TIMEOUT {
-            // Nothing new for a while: the tail is missing too.
+        let tail_lost = self.tail_lost.is_some_and(|at| now.duration_since(at) >= REORDER_GRACE);
+        let limit = if tail_lost || now.duration_since(self.last_activity) >= TAIL_TIMEOUT {
+            // Nothing new for a while, or a later video message started:
+            // the tail is missing too.
             self.frag_count
         } else if self.gap_since.is_some_and(|at| now.duration_since(at) >= REORDER_GRACE) {
             self.highest_index
@@ -383,6 +402,19 @@ impl ReceiveTracker {
         let Some(recovered) = slot.add(now, fragment) else { return };
         self.held_bytes += slot.bytes - before;
         self.stats.received = self.stats.received.wrapping_add(1);
+        let audio_done = slot.tag == Some(Tag::Audio as u8) && slot.complete.is_some();
+        let video_started = fragment.index == 0 && slot.tag == Some(Tag::Video as u8);
+        // Audio skips video still in flight, never other messages. The media
+        // opener's replay window absorbs the reordering.
+        if audio_done && self.only_video_before(msg_id) {
+            let slot = self.slots.get_mut(&msg_id).expect("slot exists");
+            if let Some(message) = slot.complete.replace(Vec::new()) {
+                slot.delivered = true;
+                slot.bytes -= message.len();
+                self.held_bytes -= message.len();
+                self.ready.push_back(message);
+            }
+        }
         if let Some(nacked) = recovered {
             self.stats.recovered = self.stats.recovered.wrapping_add(1);
             // Karn: only unambiguous (single NACK) samples.
@@ -390,8 +422,39 @@ impl ReceiveTracker {
                 self.rtt = (self.rtt * 3 + now.duration_since(at)) / 4;
             }
         }
+        if video_started {
+            self.mark_tails_lost(now, msg_id);
+        }
         self.release();
         while self.held_bytes > MAX_HELD_BYTES && self.drop_head() {}
+    }
+
+    /// Whether every undelivered message before `msg_id` is known to be video.
+    fn only_video_before(&self, msg_id: u32) -> bool {
+        let Some(mut id) = self.next else { return false };
+        while id != msg_id {
+            let video = self.slots.get(&id).is_some_and(|slot| slot.delivered || slot.tag == Some(Tag::Video as u8));
+            if !video {
+                return false;
+            }
+            id = id.wrapping_add(1);
+        }
+        true
+    }
+
+    /// Video goes out one message at a time, so once video `msg_id` starts,
+    /// every fragment of earlier video messages has been sent: missing tails
+    /// are lost, not late.
+    fn mark_tails_lost(&mut self, now: Instant, msg_id: u32) {
+        let Some(mut id) = self.next else { return };
+        while id != msg_id {
+            if let Some(slot) = self.slots.get_mut(&id) {
+                if slot.tag == Some(Tag::Video as u8) && slot.complete.is_none() {
+                    slot.tail_lost.get_or_insert(now);
+                }
+            }
+            id = id.wrapping_add(1);
+        }
     }
 
     /// Delivers complete messages at the head of the window.
@@ -402,7 +465,9 @@ impl ReceiveTracker {
             }
             let mut slot = self.slots.remove(&next).expect("slot exists");
             self.held_bytes -= slot.bytes;
-            self.ready.extend(slot.complete.take());
+            if !slot.delivered {
+                self.ready.extend(slot.complete.take());
+            }
             self.next = Some(next.wrapping_add(1));
         }
     }
@@ -633,6 +698,71 @@ mod tests {
         tracker.push(start, &parts[1]);
         assert!(tracker.poll(start + Duration::from_millis(5)).is_empty());
         let ranges = tracker.poll(start + TAIL_TIMEOUT);
+        assert_eq!(ranges, vec![NackRange { msg_id: 0, start: 2, count: parts.len() as u16 - 2 }]);
+    }
+
+    #[test]
+    fn audio_skips_an_incomplete_video_message() {
+        let mut tracker = ordered();
+        let now = Instant::now();
+        let video = message(3_000, 1);
+        let parts = fragments(&video, 0);
+        let audio = frame::wrap(Tag::Audio, &[2; 100]);
+        tracker.push(now, &parts[0]);
+        tracker.push(now, &fragments(&audio, 1)[0]);
+        assert_eq!(drain(&mut tracker), vec![audio.clone()], "no wait for video 0");
+        // A later video still waits for the earlier one.
+        let next_video = message(10, 4);
+        tracker.push(now, &fragments(&next_video, 2)[0]);
+        assert!(drain(&mut tracker).is_empty());
+        tracker.push(now, &parts[1]);
+        tracker.push(now, &parts[2]);
+        assert_eq!(drain(&mut tracker), vec![video, next_video]);
+        // Late duplicates are ignored and the window is empty.
+        tracker.push(now, &fragments(&audio, 1)[0]);
+        assert!(drain(&mut tracker).is_empty());
+        assert!(tracker.slots.is_empty());
+        assert_eq!(tracker.held_bytes, 0);
+    }
+
+    #[test]
+    fn input_and_audio_keep_order_behind_non_video() {
+        let mut tracker = ordered();
+        let now = Instant::now();
+        // A lost key down must not land after its key up.
+        let down = frame::wrap(Tag::Input, b"down");
+        let up = frame::wrap(Tag::Input, b"up");
+        let audio = frame::wrap(Tag::Audio, &[5; 50]);
+        tracker.push(now, &fragments(&message(10, 9), 0)[0]);
+        assert_eq!(drain(&mut tracker).len(), 1);
+        tracker.push(now, &fragments(&up, 2)[0]);
+        tracker.push(now, &fragments(&audio, 3)[0]);
+        assert!(drain(&mut tracker).is_empty(), "message 1 is unknown, so nothing skips it");
+        tracker.push(now, &fragments(&down, 1)[0]);
+        assert_eq!(drain(&mut tracker), vec![down, up, audio]);
+        // Input behind incomplete video waits too.
+        let video = message(3_000, 1);
+        let parts = fragments(&video, 4);
+        let key = frame::wrap(Tag::Input, b"key");
+        tracker.push(now, &parts[0]);
+        tracker.push(now, &fragments(&key, 5)[0]);
+        assert!(drain(&mut tracker).is_empty());
+        tracker.push(now, &parts[1]);
+        tracker.push(now, &parts[2]);
+        assert_eq!(drain(&mut tracker), vec![video, key]);
+    }
+
+    #[test]
+    fn a_later_video_message_nacks_the_missing_tail_at_once() {
+        let mut tracker = ordered();
+        let start = Instant::now();
+        let parts = fragments(&message(6_000, 1), 0);
+        tracker.push(start, &parts[0]);
+        tracker.push(start, &parts[1]);
+        tracker.push(start, &fragments(&message(10, 2), 1)[0]);
+        assert!(tracker.poll(start).is_empty(), "within the reorder grace");
+        let ranges = tracker.poll(start + REORDER_GRACE);
+        assert!(REORDER_GRACE < TAIL_TIMEOUT);
         assert_eq!(ranges, vec![NackRange { msg_id: 0, start: 2, count: parts.len() as u16 - 2 }]);
     }
 

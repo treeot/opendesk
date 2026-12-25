@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { openPath, revealItemInDir } from "@tauri-apps/plugin-opener";
 import * as api from "../lib/api";
 import { friendlyError, useNotify } from "../lib/notify";
+import { ManagedNote } from "./Company";
 import { formatFileSize } from "./FileTransfer";
 
 const formatWhen = (ms: number) => ms ? new Date(ms).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }) : "";
@@ -24,7 +25,7 @@ const SOURCES: { id: api.RecordingSource; label: string }[] = [
   { id: "host", label: "Host recordings" },
 ];
 
-export default function Recordings() {
+export default function Recordings({ managedBy }: { managedBy?: string }) {
   const notify = useNotify();
   const [source, setSource] = useState<api.RecordingSource>("viewer");
   const [recordings, setRecordings] = useState<api.RecordingEntry[]>([]);
@@ -76,7 +77,8 @@ export default function Recordings() {
       </div>
       {source === "host" && (
         <div className="recordings-host-setting">
-          <label className="toggle-label"><input type="checkbox" checked={recordIncoming ?? false} disabled={recordIncoming === null} onChange={(event) => toggleRecordIncoming(event.target.checked)} /><span>Record incoming sessions</span></label>
+          <label className="toggle-label"><input type="checkbox" checked={recordIncoming ?? false} disabled={recordIncoming === null || managedBy !== undefined} onChange={(event) => toggleRecordIncoming(event.target.checked)} /><span>Record incoming sessions</span></label>
+          {managedBy && <ManagedNote org={managedBy} />}
           <p className="caption">Saves every session on this computer as a video file, for compliance. The viewer is shown that the session is being recorded, and each file is noted in the session log. Applies from the next session.</p>
         </div>
       )}

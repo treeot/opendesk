@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// `Control::Error` code the relay sends when a `register` names an ID that is
 /// leased to a different token.
@@ -24,14 +25,35 @@ pub const ERROR_INVALID_REGISTER: &str = "invalid_register";
 pub const ERROR_INVALID_CONNECT: &str = "invalid_connect";
 /// A first message that is neither `register` nor `connect`.
 pub const ERROR_INVALID_CONTROL: &str = "invalid_control";
+/// A private relay needs a pass and none was sent.
+pub const ERROR_PASS_REQUIRED: &str = "pass_required";
+/// The pass is malformed, expired, revoked, or for another relay or ID.
+pub const ERROR_PASS_INVALID: &str = "pass_invalid";
+/// The company has as many sessions open as its plan allows.
+pub const ERROR_ORG_LIMIT: &str = "org_limit";
 // Relays older than these codes just close the socket. Apps that don't know
 // a code treat it like that close: a generic rejection they retry.
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum Control {
-    Register { peer_id: String, token: String, ver: u32 },
-    Connect { target: String, peer_id: String, ver: u32 },
+    Register {
+        peer_id: String,
+        token: String,
+        ver: u32,
+        /// Proof from a management console that this device may use a private
+        /// relay (see `crate::pass`). Public relays ignore it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pass: Option<String>,
+    },
+    Connect {
+        target: String,
+        peer_id: String,
+        ver: u32,
+        /// See `Register`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pass: Option<String>,
+    },
     /// Relay → both peers once bridged. `ice_servers` holds TURN servers with
     /// short-lived credentials when the relay has TURN configured. Older
     /// relays never send it and older apps ignore it.
@@ -41,6 +63,11 @@ pub enum Control {
         peer_id: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         ice_servers: Vec<IceServer>,
+        /// To the host only, from a private relay: whether it checked the
+        /// viewer's pass, so that `peer_id` is more than the viewer's claim.
+        /// Absent means it is not. Older apps ignore it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        viewer_verified: Option<bool>,
     },
     Ice { session: String, cand: String },
     Error { code: String },
@@ -120,9 +147,22 @@ pub enum Control {
     /// online right now. The relay answers `PresenceResult` and closes. It is
     /// rate-limited like any connection and the list is capped, so it cannot be
     /// used to scan the ID space cheaply.
-    Presence { ids: Vec<String> },
+    Presence {
+        ids: Vec<String>,
+        /// See `Register`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pass: Option<String>,
+    },
     /// Relay → viewer: the subset of a `Presence` query whose hosts are online.
-    PresenceResult { online: Vec<String> },
+    PresenceResult {
+        online: Vec<String>,
+        /// From a private relay: the round trip in milliseconds between it and
+        /// each of these hosts that is waiting for a viewer there. A host
+        /// waits on all of its company's relays, so a viewer adds its own
+        /// round trip to find the best one. Older apps ignore it.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        round_trips_ms: BTreeMap<String, u32>,
+    },
     /// Host → viewer, after the first `MonitorList`: this host can restart the
     /// computer and come back hosting (unattended access on, and the platform
     /// can reboot without a prompt). Hosts that can't never send it, so viewers
@@ -163,6 +203,16 @@ pub enum Control {
     /// mouse). The viewer hides its pointer over the remote screen until the
     /// next `CursorShape`.
     CursorHidden,
+    /// Viewer to host: this viewer draws the host's cursor shape, so the host
+    /// may send `CursorImage`/`CursorRef`/`CursorHidden`. Hosts send no cursor
+    /// messages to viewers that never say this. Older hosts ignore it.
+    CursorSupport,
+    /// Host to viewer: a new cursor shape as a base64 PNG (much smaller than
+    /// `CursorShape`'s number array). `id` names it for later `CursorRef`s
+    /// in this session. Only sent after `CursorSupport`.
+    CursorImage { id: u32, width: u16, height: u16, hot_x: u16, hot_y: u16, png: String },
+    /// Host to viewer: show the `CursorImage` already sent with this `id`.
+    CursorRef { id: u32 },
     /// Viewer → host: which codecs this viewer can decode beyond the baseline
     /// H.264. `hevc` lets the host switch the stream to HEVC where its hardware
     /// can encode it; the host falls back to H.264 otherwise and the frame
@@ -184,6 +234,10 @@ pub enum Control {
     /// Viewer → host: the person is still there; reset the idle timer. Older
     /// hosts ignore it.
     StillHere,
+    /// Viewer to host: play host audio (`on`) or not. When off the host
+    /// stops sending audio. Hosts start with it on, so viewers that never
+    /// send it get audio as before; older hosts ignore it.
+    SetAudio { on: bool },
     /// Host → viewer, just before a `Bye`: why the host is ending the session.
     /// `code` is one of the `END_*` codes or a newer one. Older viewers ignore
     /// it and show the plain "host ended the session" message.
@@ -311,29 +365,37 @@ mod tests {
 
     #[test]
     fn register_roundtrips() {
-        let c = Control::Register { peer_id: "123-456-789".into(), token: "00".repeat(32), ver: 1 };
+        let c = Control::Register { peer_id: "123-456-789".into(), token: "00".repeat(32), ver: 1, pass: None };
         let bytes = c.to_bytes();
         assert_eq!(Control::from_bytes(&bytes), Some(c));
     }
 
     #[test]
     fn wire_uses_t_discriminator() {
-        let c = Control::Connect { target: "1".into(), peer_id: "2".into(), ver: 1 };
+        let c = Control::Connect { target: "1".into(), peer_id: "2".into(), ver: 1, pass: None };
         let json = String::from_utf8(c.to_bytes()).unwrap();
         assert!(json.contains("\"t\":\"connect\""));
     }
 
     #[test]
     fn paired_with_peer_id_roundtrips() {
-        let c = Control::Paired { session: "s1".into(), peer_role: "host".into(), peer_id: "987654321".into(), ice_servers: Vec::new() };
-        assert!(!String::from_utf8(c.to_bytes()).unwrap().contains("ice_servers"));
+        let c = Control::Paired { session: "s1".into(), peer_role: "host".into(), peer_id: "987654321".into(), ice_servers: Vec::new(), viewer_verified: None };
+        assert_eq!(c.to_bytes(), br#"{"t":"paired","session":"s1","peer_role":"host","peer_id":"987654321"}"#);
         assert_eq!(Control::from_bytes(&c.to_bytes()), Some(c));
+    }
+
+    #[test]
+    fn paired_says_whether_the_viewer_was_verified() {
+        for viewer_verified in [Some(true), Some(false)] {
+            let c = Control::Paired { session: "s1".into(), peer_role: "host".into(), peer_id: "987654321".into(), ice_servers: Vec::new(), viewer_verified };
+            assert_eq!(Control::from_bytes(&c.to_bytes()), Some(c));
+        }
     }
 
     #[test]
     fn paired_carries_turn_servers_without_printing_credentials() {
         let server = IceServer { urls: vec!["turn:turn.example.com:3478?transport=udp".into()], username: Some("user".into()), credential: Some("s3cret".into()) };
-        let c = Control::Paired { session: "s1".into(), peer_role: "host".into(), peer_id: "987654321".into(), ice_servers: vec![server] };
+        let c = Control::Paired { session: "s1".into(), peer_role: "host".into(), peer_id: "987654321".into(), ice_servers: vec![server], viewer_verified: None };
         assert!(!format!("{c:?}").contains("s3cret"));
         assert_eq!(Control::from_bytes(&c.to_bytes()), Some(c));
     }
@@ -348,8 +410,9 @@ mod tests {
             Control::MonitorStreamClosed { id: 7 },
             Control::MonitorStreamRefused { id: 7, code: MONITOR_STREAM_LIMIT.into() },
             Control::SetInputMonitor { id: 7 },
-            Control::Presence { ids: vec!["123456789".into(), "987654321".into()] },
-            Control::PresenceResult { online: vec!["123456789".into()] },
+            Control::Presence { ids: vec!["123456789".into(), "987654321".into()], pass: None },
+            Control::PresenceResult { online: vec!["123456789".into()], round_trips_ms: BTreeMap::new() },
+            Control::PresenceResult { online: vec!["123456789".into()], round_trips_ms: [("123456789".into(), 42)].into() },
             Control::RestartSupport,
             Control::RequestRestart,
             Control::Restarting,
@@ -460,6 +523,11 @@ mod tests {
         let shape = Control::CursorShape { width: 2, height: 1, hot_x: 0, hot_y: 0, rgba: vec![1, 2, 3, 4, 5, 6, 7, 8] };
         assert_eq!(Control::from_bytes(&shape.to_bytes()), Some(shape));
         assert_eq!(Control::from_bytes(&Control::CursorHidden.to_bytes()), Some(Control::CursorHidden));
+        let image = Control::CursorImage { id: 3, width: 2, height: 1, hot_x: 1, hot_y: 0, png: "iVBORw0KGgo=".into() };
+        assert_eq!(String::from_utf8(image.to_bytes()).unwrap(), r#"{"t":"cursor_image","id":3,"width":2,"height":1,"hot_x":1,"hot_y":0,"png":"iVBORw0KGgo="}"#);
+        assert_eq!(Control::from_bytes(&image.to_bytes()), Some(image));
+        assert_eq!(String::from_utf8(Control::CursorRef { id: 3 }.to_bytes()).unwrap(), r#"{"t":"cursor_ref","id":3}"#);
+        assert_eq!(Control::from_bytes(&Control::CursorSupport.to_bytes()), Some(Control::CursorSupport));
     }
 
     #[test]
@@ -550,6 +618,10 @@ mod tests {
         for known in [Control::KeepAlive, Control::RequestKeyframe, Control::Bye { session: String::new() }, Control::SelectMonitor { id: 2 }] {
             assert!(beta5::from_bytes(&known.to_bytes()).is_some(), "{known:?}");
         }
+        // Newer fields of a known message are skipped.
+        let paired = Control::Paired { session: "s1".into(), peer_role: "host".into(), peer_id: "987654321".into(), ice_servers: Vec::new(), viewer_verified: Some(true) };
+        assert!(String::from_utf8(paired.to_bytes()).unwrap().ends_with(r#","viewer_verified":true}"#));
+        assert!(matches!(beta5::from_bytes(&paired.to_bytes()), Some(beta5::Control::Paired { peer_id, .. }) if peer_id == "987654321"));
     }
 
     #[test]
@@ -579,6 +651,14 @@ mod tests {
         for newer in [Control::IdleWarning { seconds: 60 }, Control::StillHere, Control::EndReason { code: END_IDLE.into() }] {
             assert!(beta5::from_bytes(&newer.to_bytes()).is_none(), "{newer:?}");
         }
+    }
+
+    #[test]
+    fn set_audio_has_a_stable_wire_name_old_peers_skip() {
+        let off = Control::SetAudio { on: false };
+        assert_eq!(String::from_utf8(off.to_bytes()).unwrap(), r#"{"t":"set_audio","on":false}"#);
+        assert_eq!(Control::from_bytes(&off.to_bytes()), Some(off.clone()));
+        assert!(beta5::from_bytes(&off.to_bytes()).is_none());
     }
 
     #[test]

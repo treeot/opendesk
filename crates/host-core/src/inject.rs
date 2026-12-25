@@ -42,6 +42,13 @@ pub trait InputInjector {
     /// The shared display changed: `Some(id)` is a monitor id from the
     /// capturer's list, `None` the main display. Pointer moves land on it.
     fn select_display(&mut self, _display: Option<u32>) {}
+
+    /// The thread is about to move to another desktop: give up whatever
+    /// belongs to this one.
+    fn leave_desktop(&mut self) {}
+
+    /// Let go of every key and button that is still down.
+    fn release_all(&mut self) {}
 }
 
 impl<T: InputInjector + ?Sized> InputInjector for Box<T> {
@@ -52,6 +59,14 @@ impl<T: InputInjector + ?Sized> InputInjector for Box<T> {
     fn select_display(&mut self, display: Option<u32>) {
         (**self).select_display(display);
     }
+
+    fn leave_desktop(&mut self) {
+        (**self).leave_desktop();
+    }
+
+    fn release_all(&mut self) {
+        (**self).release_all();
+    }
 }
 
 pub struct EnigoInjector {
@@ -60,6 +75,24 @@ pub struct EnigoInjector {
     pen: pen::PenInjector,
     gamepads: gamepad::Gamepads,
     held_keys: crate::keyboard::HeldKeys,
+    held_buttons: HeldButtons,
+}
+
+/// Mouse buttons pressed and not yet released.
+#[derive(Default, Debug)]
+struct HeldButtons(Vec<u8>);
+
+impl HeldButtons {
+    fn set(&mut self, button: u8, down: bool) {
+        self.0.retain(|held| *held != button);
+        if down {
+            self.0.push(button);
+        }
+    }
+
+    fn drain(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.0)
+    }
 }
 
 impl EnigoInjector {
@@ -71,7 +104,7 @@ impl EnigoInjector {
         let settings = Settings { open_prompt_to_get_permissions: false, ..Settings::default() };
         Enigo::new(&settings)
             .ok()
-            .map(|enigo| Self { enigo, display: None, pen: pen::PenInjector::default(), gamepads: gamepad::Gamepads::default(), held_keys: Default::default() })
+            .map(|enigo| Self { enigo, display: None, pen: pen::PenInjector::default(), gamepads: gamepad::Gamepads::default(), held_keys: Default::default(), held_buttons: Default::default() })
     }
 }
 
@@ -94,6 +127,7 @@ impl InputInjector for EnigoInjector {
                 }
             },
             InputEvent::MouseButton { button, down } => {
+                self.held_buttons.set(button, down);
                 let Some(button) = map_button(button) else {
                     return;
                 };
@@ -156,12 +190,28 @@ impl InputInjector for EnigoInjector {
     fn select_display(&mut self, display: Option<u32>) {
         self.display = display;
     }
+
+    /// Synthetic pen and touch devices are made on the desktop they are for.
+    fn leave_desktop(&mut self) {
+        self.pen = pen::PenInjector::default();
+    }
+
+    fn release_all(&mut self) {
+        for button in self.held_buttons.drain().into_iter().filter_map(map_button) {
+            let _ = self.enigo.button(button, Direction::Release);
+        }
+        crate::keyboard::release_all(&mut self.enigo, &mut self.held_keys);
+        #[cfg(target_os = "windows")]
+        for key in self.enigo.held().0 {
+            let _ = self.enigo.key(key, Direction::Release);
+        }
+    }
 }
 
 impl Drop for EnigoInjector {
-    /// The session ended: release any physical key the viewer left down.
+    /// The session ended: release what the viewer left down.
     fn drop(&mut self) {
-        crate::keyboard::release_all(&mut self.enigo, &mut self.held_keys);
+        self.release_all();
     }
 }
 
@@ -434,6 +484,14 @@ impl InputInjector for NoopInjector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn held_buttons_are_released_once() {
+        let mut held = HeldButtons::default();
+        for (button, down) in [(1, true), (2, true), (1, true), (2, false)] { held.set(button, down); }
+        assert_eq!(held.drain(), [1]);
+        assert!(held.drain().is_empty());
+    }
 
     #[test]
     fn norm_to_pixel_maps_endpoints() {

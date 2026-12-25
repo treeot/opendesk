@@ -1,7 +1,9 @@
 //! The desktop viewer's retry rules and error wording, for the browser.
 //!
 //! A copy of the viewer half of `host_core::reconnect` (host-core does not
-//! build for wasm). `tests/interop.rs` checks the two stay in step.
+//! build for wasm). `tests/interop.rs` checks the two stay in step. The one
+//! difference is a refused pass: the app syncs for a new one and retries, the
+//! browser can't, so it stops and says where to get one.
 
 use std::time::Duration;
 
@@ -19,6 +21,8 @@ pub enum DisconnectReason {
     AuthFailure,
     PeerUnavailable,
     RelayRefused,
+    /// A private relay turned the pass down or got none.
+    PassRefused,
     KeyNotConfirmed,
 }
 
@@ -62,12 +66,19 @@ pub const PEER_UNAVAILABLE_MESSAGE: &str = "That device is offline or already in
 pub const RELAY_LIMITED_MESSAGE: &str = "The relay is limiting connections from your network. Wait a minute and connect again.";
 pub const RELAY_REFUSED_MESSAGE: &str = "The relay didn't accept the connection request. Check the ID, and update OpenDesk if it keeps happening.";
 
+pub const PASS_REQUIRED_MESSAGE: &str = "This relay is private. Open the device from your company's console to connect to it here.";
+pub const PASS_INVALID_MESSAGE: &str = "The company relay didn't accept this link. Links work for 5 minutes, so open the device from the console again.";
+pub const ORG_LIMIT_MESSAGE: &str = "Your company has as many sessions open as its plan allows. Try again when one has ended.";
+
 pub fn connect_refusal_message(code: &str) -> Option<&'static str> {
     use protocol::control::*;
     match code {
         ERROR_PEER_UNAVAILABLE => Some(PEER_UNAVAILABLE_MESSAGE),
         ERROR_CONNECT_RATE | ERROR_RELAY_BUSY => Some(RELAY_LIMITED_MESSAGE),
         ERROR_INVALID_CONNECT | ERROR_INVALID_CONTROL => Some(RELAY_REFUSED_MESSAGE),
+        ERROR_PASS_REQUIRED => Some(PASS_REQUIRED_MESSAGE),
+        ERROR_PASS_INVALID => Some(PASS_INVALID_MESSAGE),
+        ERROR_ORG_LIMIT => Some(ORG_LIMIT_MESSAGE),
         _ => None,
     }
 }
@@ -118,8 +129,11 @@ pub fn classify_viewer_error(error: &str) -> DisconnectReason {
     if error == PEER_UNAVAILABLE_MESSAGE {
         return DisconnectReason::PeerUnavailable;
     }
-    if error == RELAY_LIMITED_MESSAGE || error == RELAY_REFUSED_MESSAGE {
+    if [RELAY_LIMITED_MESSAGE, RELAY_REFUSED_MESSAGE, ORG_LIMIT_MESSAGE].contains(&error) {
         return DisconnectReason::RelayRefused;
+    }
+    if error == PASS_REQUIRED_MESSAGE || error == PASS_INVALID_MESSAGE {
+        return DisconnectReason::PassRefused;
     }
     if error == KEY_NOT_CONFIRMED {
         return DisconnectReason::KeyNotConfirmed;
@@ -240,6 +254,18 @@ mod tests {
             NextStep::Stop { message: PEER_UNAVAILABLE_MESSAGE.into() }
         );
         assert!(matches!(after_failure(PEER_UNAVAILABLE_MESSAGE, true, 0, Duration::ZERO), NextStep::Retry { .. }));
+    }
+
+    #[test]
+    fn a_refused_pass_stops_even_a_reconnect() {
+        for code in [protocol::control::ERROR_PASS_REQUIRED, protocol::control::ERROR_PASS_INVALID] {
+            let message = connect_refusal_message(code).unwrap();
+            for started in [false, true] {
+                assert_eq!(after_failure(message, started, 0, Duration::ZERO), NextStep::Stop { message: message.into() });
+            }
+        }
+        // The relay may not have noticed yet that the old session ended.
+        assert!(matches!(after_failure(ORG_LIMIT_MESSAGE, true, 0, Duration::ZERO), NextStep::Retry { .. }));
     }
 
     #[test]

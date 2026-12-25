@@ -19,6 +19,11 @@ services:
       RELAY_TURN_KEY_API_TOKEN: ${RELAY_TURN_KEY_API_TOKEN:-}
       RELAY_TURN_TTL_SECS: ${RELAY_TURN_TTL_SECS:-}
       RELAY_TURN_MAX_SESSIONS: ${RELAY_TURN_MAX_SESSIONS:-}
+      # Optional private mode; see docs/DEPLOYMENT.md. Off while blank.
+      RELAY_CONSOLE_URL: ${RELAY_CONSOLE_URL:-}
+      RELAY_CONSOLE_TOKEN: ${RELAY_CONSOLE_TOKEN:-}
+      RELAY_ID: ${RELAY_ID:-}
+      RELAY_PASS_KEYS: ${RELAY_PASS_KEYS:-}
     volumes:
       - relay_data:/data
     expose:

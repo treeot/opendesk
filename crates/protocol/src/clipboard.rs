@@ -1,5 +1,9 @@
 pub const MAX_CLIPBOARD: usize = 1_000_000;
 pub const MAX_CLIPBOARD_IMAGE: usize = 5_000_000;
+/// Largest encoded `ClipboardMsg` a sender should send. Receivers drop Data
+/// frames over 256 KiB, so this keeps 1 KiB for the data tag, sealing and
+/// framing. The limits above stay as they are so older senders still parse.
+pub const MAX_CLIPBOARD_MSG: usize = 255 * 1024;
 /// Most entries one file-list announcement may carry.
 pub const MAX_CLIPBOARD_FILES: usize = 1_000;
 /// Longest file name, in bytes, a file-list announcement may carry.
@@ -55,6 +59,20 @@ impl ClipboardMsg {
             seq,
             content: ClipboardContent::Text(text),
         }
+    }
+    /// Length of `to_bytes()` without building it.
+    pub fn encoded_len(&self) -> usize {
+        8 + match &self.content {
+            ClipboardContent::Text(text) => 4 + text.len(),
+            ClipboardContent::Image { png, .. } => 16 + png.len(),
+            ClipboardContent::Files(files) => {
+                8 + files.iter().map(|file| 11 + file.name.len()).sum::<usize>()
+            }
+        }
+    }
+    /// True when this message fits a peer's Data frame (see `MAX_CLIPBOARD_MSG`).
+    pub fn fits_data_frame(&self) -> bool {
+        self.encoded_len() <= MAX_CLIPBOARD_MSG
     }
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut bytes = self.seq.to_be_bytes().to_vec();
@@ -231,6 +249,17 @@ mod tests {
         );
         assert!(ClipboardMsg::from_bytes(&b).is_none());
         assert!(ClipboardMsg::from_bytes(&[0xff, 0]).is_none());
+    }
+    #[test]
+    fn encoded_len_matches_and_caps_messages() {
+        let image = ClipboardContent::Image { width: 1, height: 1, png: vec![0; 10] };
+        let files = ClipboardContent::Files(vec![file("a.txt", 1, false), file("dir", 0, true)]);
+        for content in [ClipboardContent::Text("héllo".into()), image, files] {
+            let msg = ClipboardMsg { seq: 3, content };
+            assert_eq!(msg.encoded_len(), msg.to_bytes().len());
+        }
+        assert!(ClipboardMsg::text(0, "x".repeat(MAX_CLIPBOARD_MSG - 12)).fits_data_frame());
+        assert!(!ClipboardMsg::text(0, "x".repeat(MAX_CLIPBOARD_MSG - 11)).fits_data_frame());
     }
     fn file(name: &str, size: u64, is_dir: bool) -> ClipboardFile {
         ClipboardFile {

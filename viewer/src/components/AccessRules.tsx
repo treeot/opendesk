@@ -1,4 +1,5 @@
 import { type FormEvent, useEffect, useState } from "react";
+import { ManagedNote } from "./Company";
 import { type AccessRules as Rules, type AllowMode, type HoursRule, getAccessRules, getIdleTimeout, setAccessRules, setIdleTimeout } from "../lib/api";
 
 const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
@@ -30,8 +31,11 @@ export const describeRule = (rule: HoursRule) => {
 
 const errorText = (error: unknown) => (typeof error === "string" ? error : error instanceof Error ? error.message : "Could not save the access rules.");
 
+/** The company deciding some of these rules, and which. */
+export interface ManagedRules { org: string; viewers: boolean; hours: boolean }
+
 /** Allowed viewer IDs, how they are used, and allowed connection hours. */
-export default function AccessRules() {
+export default function AccessRules({ managed }: { managed?: ManagedRules }) {
   const [saved, setSaved] = useState<Rules | null>(null);
   const [draft, setDraft] = useState<Rules | null>(null);
   const [newId, setNewId] = useState("");
@@ -83,6 +87,8 @@ export default function AccessRules() {
       <span className="eyebrow">ACCESS RULES</span>
       <h2>Who can connect</h2>
       <p className="caption">IDs come from the relay and can be faked, so every viewer still needs the password. Use the list to narrow who may try, not as a password.</p>
+      {managed?.viewers && <ManagedNote org={managed.org} />}
+      <fieldset className="managed-fields" disabled={managed?.viewers} aria-label="Allowed devices">
       <fieldset className="access-modes">
         <legend className="access-rules__legend">Listed devices</legend>
         {MODES.map((option) => (
@@ -106,8 +112,10 @@ export default function AccessRules() {
         <input value={newLabel} maxLength={64} onChange={(event) => setNewLabel(event.target.value)} placeholder="Label (optional)" aria-label="Allowed device label" />
         <button className="primary-button" type="submit">Add</button>
       </form>
+      </fieldset>
 
-      <div className="access-hours">
+      <fieldset className="managed-fields access-hours" disabled={managed?.hours} aria-label="Allowed hours">
+        {managed?.hours && <ManagedNote org={managed.org} />}
         <label className="toggle-label"><input type="checkbox" checked={draft.hours.enabled} onChange={(event) => update({ hours: { enabled: event.target.checked, rules: event.target.checked && draft.hours.rules.length === 0 ? [{ days: [0, 1, 2, 3, 4], start: 9 * 60, end: 17 * 60 }] : draft.hours.rules } })} /><span>Only accept connections during set hours</span></label>
         <p className="caption">In this computer's local time. Outside these hours every connection is turned away, unattended access included. An end time before the start runs past midnight.</p>
         {draft.hours.enabled && <div className="access-hours__rules">
@@ -125,7 +133,7 @@ export default function AccessRules() {
           ))}
           <button className="quiet-button" type="button" onClick={() => update({ hours: { ...draft.hours, rules: [...draft.hours.rules, { days: [5, 6], start: 0, end: 0 }] } })}>Add time range</button>
         </div>}
-      </div>
+      </fieldset>
 
       <div className="access-rules__footer">
         {message && <p className={message.startsWith("Saved") ? "caption" : "message"} role="status">{message}</p>}
@@ -136,7 +144,7 @@ export default function AccessRules() {
 }
 
 /** How long a hosted session may go unused before the host ends it. */
-export function IdleTimeout() {
+export function IdleTimeout({ managedBy }: { managedBy?: string }) {
   const [minutes, setMinutes] = useState<number | null>(null);
   const [message, setMessage] = useState<string | null>(null);
 
@@ -158,8 +166,9 @@ export function IdleTimeout() {
       <span className="eyebrow">IDLE SESSIONS</span>
       <h2>Disconnect unused sessions</h2>
       <p className="caption">Counts mouse and keyboard input, files, clipboard and chat from the viewer. The viewer is warned a minute before and can stay connected.</p>
+      {managedBy && <ManagedNote org={managedBy} />}
       <label className="recordings-cap__select">Disconnect after&nbsp;
-        <select value={minutes ?? 0} disabled={minutes === null} onChange={(event) => void change(Number(event.target.value))} aria-label="Disconnect after minutes without input">
+        <select value={minutes ?? 0} disabled={minutes === null || managedBy !== undefined} onChange={(event) => void change(Number(event.target.value))} aria-label="Disconnect after minutes without input">
           {choices.map((value) => <option key={value} value={value}>{value === 0 ? "Never" : `${value} minutes without input`}</option>)}
         </select>
       </label>

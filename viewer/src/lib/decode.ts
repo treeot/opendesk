@@ -118,7 +118,7 @@ export function makeDecoder(canvas: HTMLCanvasElement, options: DecoderOptions):
       if (!frame) return;
       sizeCanvas(canvas, frame.width, frame.height);
       const queued = decoder.state === "configured" ? decoder.decodeQueueSize : 0;
-      const action = policy.next(frame, queued);
+      const action = policy.next(frame, queued, now());
       if (!action.decode) {
         if (action.requestKeyframe) requestKeyframe();
         return;

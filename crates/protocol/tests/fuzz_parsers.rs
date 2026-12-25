@@ -15,6 +15,7 @@ use protocol::control::Control;
 use protocol::datamsg::DataMsg;
 use protocol::filexfer::FileMsg;
 use protocol::input::{GamepadState, InputEvent, PointerContact, PointerKind, PointerPhase};
+use protocol::pass::{PassKey, PassVerifier};
 
 /// A tiny deterministic PRNG (splitmix64); no dev-dependency needed.
 struct Rng(u64);
@@ -64,10 +65,10 @@ const MAX_LEN: usize = 512;
 /// Run `parse` over many random and mutated-from-valid inputs; a panic fails the
 /// test. `idempotent` re-serializes an accepted value and requires a stable
 /// re-parse, catching parsers that accept bytes they cannot faithfully reproduce.
-fn smoke<T, P, I>(label: &str, seeds: &[Vec<u8>], parse: P, idempotent: I)
+fn smoke<T, P, I, R>(label: &str, seeds: &[Vec<u8>], parse: P, idempotent: I)
 where
     P: Fn(&[u8]) -> Option<T>,
-    I: Fn(&T) -> Option<T>,
+    I: Fn(&T) -> Option<R>,
 {
     let mut rng = Rng(0x0D15_EA5E_u64
         ^ label
@@ -110,19 +111,32 @@ fn control_parser_is_crash_free_and_idempotent() {
             rgba: vec![1, 2, 3, 4, 5, 6, 7, 8],
         },
         Control::CursorHidden,
+        Control::CursorSupport,
+        Control::CursorImage {
+            id: 1,
+            width: 2,
+            height: 1,
+            hot_x: 0,
+            hot_y: 0,
+            png: "iVBORw0KGgo=".into(),
+        },
+        Control::CursorRef { id: 1 },
         Control::DecoderCodecs { hevc: true },
         Control::Presence {
             ids: vec!["ABC".into(), "DEF".into()],
+            pass: None,
         },
         Control::Register {
             peer_id: "123".into(),
             token: "t".into(),
             ver: 1,
+            pass: None,
         },
         Control::Connect {
             target: "x".into(),
             peer_id: "y".into(),
             ver: 1,
+            pass: None,
         },
     ]
     .iter()
@@ -306,4 +320,43 @@ fn input_event_parser_is_crash_free() {
         let (event, ts) = pair;
         InputEvent::from_bytes(&event.to_bytes(*ts))
     });
+}
+
+#[test]
+fn pass_verifier_is_crash_free_and_accepts_only_the_signed_pass() {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    use ed25519_dalek::{Signer, SigningKey};
+
+    const PAYLOAD: &str = r#"{"org":"00000000-0000-4000-8000-000000000001","dev":"00000000-0000-4000-8000-000000000002","id":"123456789","aud":"00000000-0000-4000-8000-000000000003","iat":1700000000,"exp":1700086400}"#;
+    const NOW: u64 = 1_700_000_000;
+    let key = SigningKey::from_bytes(&[7; 32]);
+    let sign = |payload: &[u8]| {
+        let signed = format!("odp1.{}", URL_SAFE_NO_PAD.encode(payload));
+        let signature = key.sign(signed.as_bytes()).to_bytes();
+        format!("{signed}.{}", URL_SAFE_NO_PAD.encode(signature))
+    };
+    let public = PassKey::parse(&URL_SAFE_NO_PAD.encode(key.verifying_key())).unwrap();
+    let relay = "00000000-0000-4000-8000-000000000003".parse().unwrap();
+    let verifier = PassVerifier::new(relay, vec![public]);
+    let good = sign(PAYLOAD.as_bytes());
+    let expected = verifier.verify(&good, None, NOW).unwrap();
+
+    // Any change to a signed pass must be refused.
+    let verify = |bytes: &[u8]| {
+        let text = std::str::from_utf8(bytes).ok()?;
+        verifier.verify(text, None, NOW).ok().map(|_| text.to_owned())
+    };
+    smoke("Pass", &[good.clone().into_bytes()], verify, |text| {
+        assert_eq!(text, &good, "a changed pass was accepted");
+        Some(())
+    });
+
+    // Signed but odd payloads, to reach the parser behind the signature.
+    let mut rng = Rng(0x0D15_EA5E);
+    for _ in 0..500 {
+        let payload = mutate(&mut rng, PAYLOAD.as_bytes());
+        if let Ok(pass) = verifier.verify(&sign(&payload), None, NOW) {
+            assert_eq!(pass.aud, expected.aud);
+        }
+    }
 }

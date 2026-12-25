@@ -74,7 +74,7 @@ Unknown `RELAY_*` variables are logged as a warning, which catches typos.
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `RELAY_TRUSTED_PROXIES` | loopback, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `fc00::/7` | Comma-separated CIDRs of reverse proxies. `none` trusts nothing. |
-| `RELAY_STATE_FILE` | unset | JSON file that keeps ID ownership across restarts. |
+| `RELAY_STATE_FILE` | unset | JSON file that keeps ID ownership across restarts, and on a private relay the console's last answer. |
 | `RELAY_ID_LEASE_SECS` | `2592000` (30 days) | How long an offline host keeps its ID. |
 | `RELAY_UNPAIRED_ID_LEASE_SECS` | `86400` (1 day) | How long an ID that has never had a viewer connect keeps its owner. |
 | `RELAY_MAX_ID_BINDINGS` | `100000` | Most IDs tracked at once. When full, the oldest offline IDs that never paired make room; if there are none, new IDs are refused. |
@@ -90,6 +90,7 @@ Unknown `RELAY_*` variables are logged as a warning, which catches typos.
 | `RELAY_TURN_KEY_ID` / `RELAY_TURN_KEY_API_TOKEN` | unset | Cloudflare TURN key and its API token. Set both or neither; see [TURN](#turn-optional). |
 | `RELAY_TURN_TTL_SECS` | `43200` (12 hours) | Lifetime of each session's TURN credentials, at most `172800` (48 hours). |
 | `RELAY_TURN_MAX_SESSIONS` | `100` | Most sessions holding TURN credentials at once. Further sessions connect without TURN. |
+| `RELAY_CONSOLE_URL` / `RELAY_CONSOLE_TOKEN` / `RELAY_ID` / `RELAY_PASS_KEYS` | unset | Turn on private mode. Set all four or none; see [Private mode](#private-mode-optional). |
 
 **Client addresses behind a proxy.** Per-IP limits and logs use the client's
 address. When a connection comes from a trusted proxy, the relay takes the
@@ -148,10 +149,11 @@ On a bare host, `127.0.0.1:9100` keeps it local.
 | `relay_connections_accepted_total` | counter | WebSocket connections accepted. |
 | `relay_pairings_total` | counter | Viewers paired with a host. |
 | `relay_relayed_bytes_total` | counter | Bytes forwarded between paired peers. |
-| `relay_rejected_total{stage, reason}` | counter | Connections refused or dropped. `stage` is `connection` (capacity, rate limits, handshake or idle timeouts) or `pairing` (the error code sent to the app, such as `id_taken` or `peer_unavailable`, or `pair_timeout`). |
+| `relay_rejected_total{stage, reason}` | counter | Connections refused or dropped. `stage` is `connection` (capacity, rate limits, handshake or idle timeouts) or `pairing` (the error code sent to the app, such as `id_taken` or `peer_unavailable`, or `pair_timeout`). On a private relay, `connection` also counts devices cut off as `revoked`. |
 | `relay_turn_minted_total` | counter | Pairings given TURN credentials. |
 | `relay_turn_failed_total` | counter | Pairings without TURN because Cloudflare's API failed, or had just failed repeatedly. |
 | `relay_turn_limited_total` | counter | Pairings without TURN because of `RELAY_TURN_MAX_SESSIONS` or the per-IP limit. |
+| `relay_console_syncs_total` / `relay_console_sync_failures_total` | counter | Successful and failed syncs with the console. Private relays only. |
 
 Without the endpoint, the logs carry the same events: one line per
 connection event with `event=` and `reason=` fields, and an `event=stats`
@@ -164,7 +166,8 @@ including `/ws`. Give every device the same list. A host registers on the
 first relay in the list that works, and a viewer asks all of them at once, so
 they find each other even when one relay is down or only one of them can
 reach it. The browser viewer and invite links use a single relay, so put the
-main one first. The default development value is
+main one first. Devices in a company use its relays instead (see
+[Private mode](#private-mode-optional)). The default development value is
 `ws://127.0.0.1:8080/ws` (`cargo run -p relay`).
 
 ## STUN
@@ -211,6 +214,65 @@ up billing alerts in Cloudflare.
 
 Cloudflare sees both devices' IP addresses, timing and traffic volume. It
 never sees session contents, which are end-to-end encrypted.
+
+## Private mode (optional)
+
+A private relay serves only devices enrolled in a company through an OpenDesk
+management console. Without these settings the relay is open to everyone, as
+described above, and ignores any pass it is sent.
+
+| Variable | Meaning |
+| --- | --- |
+| `RELAY_CONSOLE_URL` | The console's address, such as `https://console.example.com`. Plain `http://` is accepted only for `localhost`, `127.0.0.1` and `[::1]`. |
+| `RELAY_CONSOLE_TOKEN` | This relay's token from the console. Keep it secret. |
+| `RELAY_ID` | This relay's UUID from the console. |
+| `RELAY_PASS_KEYS` | The console's public keys, separated by commas (at most 8). List the old and the new one while changing keys. |
+
+The console shows all four when you add the relay to it. The relay refuses to
+start if only some are set. The bundled `compose.yaml` passes them on from
+`.env`.
+
+Each device shows a pass that the console signed for its ID and this relay. It
+can reach only hosts of its own company; other hosts look offline. An ID belongs
+to the device that registered it as well as to its token, so another device can't
+take it over while the first one's pass is valid. A device that moves to a new ID
+can't go on using passes for the old one.
+
+A company's device waits on all of its company's relays, so each of them holds
+one idle connection per device. The relay measures its round trip to every
+waiting device and tells viewers of the same company, who add their own and
+connect through the relay with the shortest total. For people and computers on
+two continents, add a relay near each and, if the direct route between them is
+poor, one with good connections to both. The relays don't talk to each other.
+
+The browser viewer works with a private relay only when it is opened from the
+console, which hands it passes that last 5 minutes and can't register a host.
+Its page must be served over `https://`, and the relays must be reachable at
+`wss://` addresses.
+
+Once a minute, and when it shuts down, the relay reports each company's
+sessions, connected time and bytes, and learns which devices or companies to
+refuse, how many sessions a company may have open on this relay, and whether it
+gets [TURN](#turn-optional). Devices that lose access are disconnected at the
+next sync, so within about a minute. Lower limits apply to new sessions only. A
+waiting host is disconnected when its pass expires and comes back with a new
+one. A session that has already started continues after its pass expires.
+
+If the console can't be reached, the relay keeps serving with what it last
+heard and keeps counting; it logs `event=console_sync_failed` at the start of
+an outage and every 10 minutes after that. With `RELAY_STATE_FILE` set, the
+console's answer is saved whenever it changes, and a restarted relay goes by the
+saved one until the first sync. It is ignored after a change of `RELAY_ID` or
+`RELAY_CONSOLE_URL`. A relay with no saved answer that has not reached the console
+yet accepts every valid pass, sets no session limits and offers no TURN. Usage is kept in memory, so a crash loses what was not yet
+reported. The last report at shutdown uses what is left of
+`RELAY_SHUTDOWN_GRACE_SECS`, or one second if that is less.
+
+Many devices often share one office address, so in private mode the per-IP
+defaults are higher: 1000 for `RELAY_MAX_CONNECTIONS_PER_IP` and
+`RELAY_NEW_ID_BURST`, and 200 for `RELAY_CONNECTION_ATTEMPT_BURST`. Values you set
+still win. The clock must be right to within two minutes, or valid passes are
+refused.
 
 ## Operations and security
 

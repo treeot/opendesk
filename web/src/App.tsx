@@ -1,17 +1,25 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Connection, type ConnectionStatus, type Socket } from "./lib/connection";
+import { INVALID_LINK, takeCompanyLink, type TakenLink } from "./lib/company";
 import { friendlyError, unsupportedReason } from "./lib/errors";
 import { DEFAULT_RELAY, saveRelay, savedRelay, viewerId } from "./lib/settings";
 import type { BrowseSignal, Core, FileSignal, HostFeature, MonitorInfo } from "./lib/types";
+import CompanyForm from "./screens/CompanyForm";
 import ConnectForm, { type ConnectRequest } from "./screens/ConnectForm";
 import Session, { type SessionControls } from "./screens/Session";
 import TwofaPrompt from "./screens/TwofaPrompt";
 import IdleBanner from "./components/IdleBanner";
 
+// Taken out of the address bar as soon as this script runs. Kept in memory
+// only: it holds passes.
+const openedWith = takeCompanyLink();
+
 export interface AppProps {
   loadCore(): Promise<Core>;
   openSocket?: (url: string) => Socket;
   unsupported?: string | null;
+  /** The link from a company's console that opened the page, if one did. */
+  link?: TakenLink | null;
 }
 
 interface Active {
@@ -19,18 +27,21 @@ interface Active {
   status: ConnectionStatus;
 }
 
-export default function App({ loadCore, openSocket, unsupported = unsupportedReason() }: AppProps) {
+export default function App({ loadCore, openSocket, unsupported = unsupportedReason(), link: initialLink = openedWith }: AppProps) {
   const [ownId] = useState(viewerId);
   const [active, setActive] = useState<Active | null>(null);
   const [monitors, setMonitors] = useState<MonitorInfo[]>([]);
   const [roundTrip, setRoundTrip] = useState<number | null>(null);
   const [features, setFeatures] = useState<HostFeature[]>([]);
+  const [link, setLink] = useState(initialLink);
   const [message, setMessage] = useState<string>();
   const [lastTarget, setLastTarget] = useState("");
   const [busy, setBusy] = useState(false);
   const [twofa, setTwofa] = useState<"required" | "invalid" | null>(null);
   // When the host will end the unused session, after its idle warning.
   const [idleEndsAt, setIdleEndsAt] = useState<number | null>(null);
+  // True while a warning may be showing, so input skips the state update otherwise.
+  const idleWarned = useRef(false);
   const lastRequest = useRef<ConnectRequest | null>(null);
   const connection = useRef<Connection | null>(null);
   const videoSink = useRef<((frame: Uint8Array) => void) | null>(null);
@@ -42,7 +53,10 @@ export default function App({ loadCore, openSocket, unsupported = unsupportedRea
 
   const controls = useMemo<SessionControls>(() => ({
     // Input resets the host's idle timer, so it also clears the warning.
-    sendInput: (event) => { connection.current?.sendInput(event); setIdleEndsAt(null); },
+    sendInput: (event) => {
+      connection.current?.sendInput(event);
+      if (idleWarned.current) { idleWarned.current = false; setIdleEndsAt(null); }
+    },
     requestKeyframe: () => connection.current?.requestKeyframe(),
     selectMonitor: (id) => connection.current?.selectMonitor(id),
     setVideoSink: (sink) => { videoSink.current = sink; },
@@ -68,6 +82,7 @@ export default function App({ loadCore, openSocket, unsupported = unsupportedRea
     secureAttention: () => connection.current?.secureAttention(),
     setMaxBitrate: (bps) => connection.current?.setMaxBitrate(bps),
     setTextReadability: (enabled) => connection.current?.setTextReadability(enabled),
+    setAudio: (on) => connection.current?.setAudio(on),
   }), []);
 
   // Leaving the page ends the session on the host right away.
@@ -75,6 +90,21 @@ export default function App({ loadCore, openSocket, unsupported = unsupportedRea
     const leave = () => connection.current?.disconnect();
     window.addEventListener("pagehide", leave);
     return () => window.removeEventListener("pagehide", leave);
+  }, []);
+
+  // A second link opened in a tab that already shows this page changes only
+  // the fragment.
+  useEffect(() => {
+    const take = () => {
+      const next = takeCompanyLink();
+      if (!next) return;
+      setLink(next);
+      setMessage(undefined);
+      setTwofa(null);
+    };
+    take();
+    window.addEventListener("hashchange", take);
+    return () => window.removeEventListener("hashchange", take);
   }, []);
 
   const connect = async (request: ConnectRequest) => {
@@ -90,13 +120,17 @@ export default function App({ loadCore, openSocket, unsupported = unsupportedRea
       setMessage(`Couldn't load the viewer: ${friendlyError(error)}`);
       return;
     }
-    saveRelay(request.relay);
-    setLastTarget(request.target);
+    const { company } = request;
+    // The company's relays and ID are for this link only.
+    if (!company) {
+      saveRelay(request.relay);
+      setLastTarget(request.target);
+    }
     setMonitors([]);
     setRoundTrip(null);
     setFeatures([]);
     const conn = new Connection(
-      { relay: request.relay, target: request.target, viewerId: ownId, password: request.password, authCode: request.authCode },
+      { relays: company?.relays ?? [{ url: request.relay }], target: request.target, viewerId: company?.viewerId ?? ownId, password: request.password, authCode: request.authCode },
       {
         status: (status) => setActive({ remoteId: request.target, status }),
         video: (frame) => videoSink.current?.(frame),
@@ -108,7 +142,7 @@ export default function App({ loadCore, openSocket, unsupported = unsupportedRea
         chat: (text) => chatSink.current?.(text),
         roundTrip: setRoundTrip,
         supports: (feature) => setFeatures((current) => (current.includes(feature) ? current : [...current, feature])),
-        idleWarning: (seconds) => setIdleEndsAt(Date.now() + seconds * 1000),
+        idleWarning: (seconds) => { idleWarned.current = true; setIdleEndsAt(Date.now() + seconds * 1000); },
         ended: (error) => {
           if (connection.current === conn) connection.current = null;
           setActive(null);
@@ -143,13 +177,19 @@ export default function App({ loadCore, openSocket, unsupported = unsupportedRea
       {prompt}
     </>;
   }
+  if (link && link !== "invalid") {
+    return <>
+      <CompanyForm key={link.target + link.viewerId} link={link} message={message} unsupported={unsupported} busy={busy} onConnect={(request) => void connect(request)} onLeave={() => { setLink(null); setMessage(undefined); setTwofa(null); }} />
+      {prompt}
+    </>;
+  }
   return (
     <>
       <ConnectForm
         viewerId={ownId}
         relay={savedRelay()}
         defaultRelay={DEFAULT_RELAY}
-        message={message}
+        message={message ?? (link === "invalid" ? INVALID_LINK : undefined)}
         unsupported={unsupported}
         busy={busy}
         initialTarget={lastTarget}

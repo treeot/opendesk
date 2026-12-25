@@ -338,16 +338,10 @@ pub mod driver {
         DIF_REGISTERDEVICE, DIF_REMOVE, DIGCF_ALLCLASSES, INSTALLFLAG_FORCE, SPDRP_HARDWAREID, SP_CLASSINSTALL_HEADER, SP_DEVINFO_DATA,
         SP_PROPCHANGE_PARAMS,
     };
-    use windows::Win32::Foundation::{CloseHandle, HLOCAL, LocalFree, ERROR_CANCELLED, ERROR_SUCCESS, WAIT_OBJECT_0};
-    use windows::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
-    use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
-    use windows::Win32::Storage::FileSystem::CreateDirectoryW;
+    use windows::Win32::Foundation::ERROR_SUCCESS;
     use windows::Win32::System::Registry::{
         RegCloseKey, RegCreateKeyExW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
     };
-    use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
-    use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
-    use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
     /// Whether the driver is installed and running.
     pub fn installed() -> bool { super::device_path().is_some() }
@@ -511,64 +505,5 @@ pub mod driver {
         Ok(())
     }
 
-    /// Creates `path` readable and writable only by SYSTEM and
-    /// Administrators, inheriting nothing, so no unelevated program can
-    /// add or swap files in it.
-    pub fn create_private_dir(path: &Path) -> Result<(), String> {
-        let sddl = wide("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
-        let name = wide(&path.to_string_lossy());
-        let mut descriptor = PSECURITY_DESCRIPTOR::default();
-        // SAFETY: NUL-terminated SDDL; the descriptor is freed below.
-        unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(PCWSTR(sddl.as_ptr()), 1, &mut descriptor, None).map_err(|error| error.to_string())?;
-            let attributes = SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: descriptor.0, bInheritHandle: false.into() };
-            let created = CreateDirectoryW(PCWSTR(name.as_ptr()), Some(&attributes));
-            let _ = LocalFree(Some(HLOCAL(descriptor.0)));
-            created.map_err(|error| format!("could not create {}: {error}", path.display()))
-        }
-    }
-
-    /// Why [`run_elevated`] failed.
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub enum ElevationError {
-        /// The user said no to Windows' administrator prompt.
-        Declined,
-        Failed(String),
-    }
-
-    /// Runs `program` with `parameters` as administrator (Windows asks the
-    /// user) and waits for it. Returns its exit code.
-    pub fn run_elevated(program: &Path, parameters: &str) -> Result<u32, ElevationError> {
-        let (verb, file, parameters) = (wide("runas"), wide(&program.to_string_lossy()), wide(parameters));
-        let mut info = SHELLEXECUTEINFOW {
-            cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
-            fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
-            lpVerb: PCWSTR(verb.as_ptr()),
-            lpFile: PCWSTR(file.as_ptr()),
-            lpParameters: PCWSTR(parameters.as_ptr()),
-            nShow: SW_HIDE.0,
-            ..Default::default()
-        };
-        // SAFETY: every string outlives the call; the process handle is
-        // closed once.
-        unsafe {
-            if let Err(error) = ShellExecuteExW(&mut info) {
-                if error.code() == ERROR_CANCELLED.to_hresult() {
-                    return Err(ElevationError::Declined);
-                }
-                return Err(ElevationError::Failed(error.to_string()));
-            }
-            if info.hProcess.is_invalid() {
-                return Err(ElevationError::Failed("Windows started no process".into()));
-            }
-            let waited = WaitForSingleObject(info.hProcess, INFINITE);
-            let mut code = 1u32;
-            let read = GetExitCodeProcess(info.hProcess, &mut code);
-            let _ = CloseHandle(info.hProcess);
-            if waited != WAIT_OBJECT_0 || read.is_err() {
-                return Err(ElevationError::Failed("lost track of the installer".into()));
-            }
-            Ok(code)
-        }
-    }
+    pub use crate::windows_service::{create_private_dir, run_elevated, ElevationError};
 }

@@ -31,6 +31,7 @@ async fn main() {
     // and closes itself with a "going away" frame.
     relay::serve(listener, app, settings.handshake_timeout(), shutdown_rx).await;
     log::info!("event=shutdown reason=signal active_connections={}", handle.active_connections());
+    let stopping = std::time::Instant::now();
     if !handle.wait_idle(settings.shutdown_grace()).await {
         log::warn!("event=shutdown reason=grace_expired active_connections={}", handle.active_connections());
     }
@@ -39,6 +40,9 @@ async fn main() {
         Ok(false) => {}
         Err(error) => log::warn!("could not save relay state on shutdown: {error}"),
     }
+    // In what is left of the grace period. At least a second, which still
+    // fits Docker's stop timeout with the default grace.
+    handle.final_sync(settings.shutdown_grace().saturating_sub(stopping.elapsed()).max(std::time::Duration::from_secs(1))).await;
 }
 
 /// Exits with a clear message on a startup problem, before anything is served.

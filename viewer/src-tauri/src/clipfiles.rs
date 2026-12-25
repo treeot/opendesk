@@ -135,8 +135,9 @@ pub(crate) fn pull_refused(req: u64, message: &str) -> bool {
 /// Host side: the viewer asked for entry `index` of announcement `seq`. Sent
 /// like a file manager download, gated and audited the same way, and only
 /// while the file is still what the host has on its clipboard.
-pub(crate) fn serve_clipboard_pull(app: &AppHandle, req: u64, seq: u64, index: u32, files_allowed: &Arc<AtomicBool>) {
-    let clipboard_allowed = app.state::<AppState>().lock().viewer_permissions.clipboard.load(Ordering::Relaxed);
+pub(crate) fn serve_clipboard_pull(app: &AppHandle, req: u64, seq: u64, index: u32, permissions: &ViewerPermissions) {
+    let files_allowed = &permissions.files;
+    let clipboard_allowed = permissions.clipboard.load(Ordering::Relaxed);
     let refusal = if !files_allowed.load(Ordering::Relaxed) {
         audit_hosted(app, AuditEvent::new(audit_kind::FILE_DOWNLOAD_REJECTED, None).with_detail("clipboard paste: file access off"));
         Some("The other computer turned off file access.")

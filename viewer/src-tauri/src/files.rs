@@ -99,6 +99,7 @@ pub(crate) fn spawn_file_receiver(
     app: AppHandle,
     mut offers: mpsc::Receiver<IncomingTransfer>,
     from: String,
+    files_allowed: Arc<AtomicBool>,
     is_host: bool,
 ) {
     tauri::async_runtime::spawn(async move {
@@ -109,18 +110,44 @@ pub(crate) fn spawn_file_receiver(
                 (state.file_outgoing.clone(), state.file_sealer.clone())
             };
             let (Some(outgoing), Some(sealer)) = (outgoing, sealer) else { break };
+            if let Err(error) = user_files::ready() {
+                // Dropping the offer unanswered would leave the viewer waiting.
+                log::warn!("refused an upload: {error}");
+                let mut answers = ReliableFileSink { outgoing, sealer, offer_id: None, transfer_id: Arc::new(Mutex::new(Some(id))), replies: None };
+                answers.send(FileMsg::Reject { id, reason: error }).await;
+                continue;
+            }
             if folder {
-                tauri::async_runtime::spawn(receive_folder_offer(app.clone(), source, id, from.clone(), outgoing, sealer, is_host));
+                user_files::spawn(receive_folder_offer(app.clone(), source, id, from.clone(), outgoing, sealer, files_allowed.clone(), is_host));
             } else {
-                tauri::async_runtime::spawn(receive_offer(app.clone(), source, id, from.clone(), outgoing, sealer, is_host));
+                user_files::spawn(receive_offer(app.clone(), source, id, from.clone(), outgoing, sealer, files_allowed.clone(), is_host));
             }
         }
     });
 }
 
+/// The sign-in service has no window to ask in. Its viewers are past the
+/// unattended password, and one that controls this computer could answer any
+/// prompt on it, so that is what decides.
+fn answer_for_nobody(app: &AppHandle) -> Option<bool> {
+    windows_service::is_service_host().then(|| app.state::<AppState>().lock().viewer_permissions.control.load(Ordering::Relaxed))
+}
+
+/// Wait for the host user's answer to file offer `id`; `offer` shows it.
+async fn ask_about_files(app: &AppHandle, id: u64, offer: FileOffer) -> bool {
+    if let Some(answer) = answer_for_nobody(app) { return answer; }
+    let (decision_tx, decision_rx) = oneshot::channel();
+    app.state::<AppState>().lock().pending_file_requests.insert(id, decision_tx);
+    // A host started at sign-in may be hidden in the tray.
+    startup::reveal_if_hidden(app);
+    emit(app, "file_offer", offer);
+    decision_rx.await.unwrap_or(false)
+}
+
 /// Ask the user about one offer and, if accepted, receive the file. Consent
 /// is awaited asynchronously before FileReceiver creates a temporary file,
 /// so no Tokio worker is blocked by the UI response.
+#[allow(clippy::too_many_arguments)]
 async fn receive_offer(
     app: AppHandle,
     mut source: host_core::datachan::TransferSource,
@@ -128,6 +155,7 @@ async fn receive_offer(
     from: String,
     outgoing: ReliableSender,
     sealer: Arc<Mutex<Sealer>>,
+    files_allowed: Arc<AtomicBool>,
     is_host: bool,
 ) {
     let mut answers = ReliableFileSink {
@@ -154,7 +182,7 @@ async fn receive_offer(
     let dest_display = dest_dir.display().to_string();
     // Checked per chunk too, so turning file access off stops an accepted
     // upload mid-way and deletes the partial file.
-    let gate = TransferGate::new(app.state::<AppState>().lock().viewer_permissions.files.clone());
+    let gate = TransferGate::new(files_allowed.clone());
     // Uploads into this host are audited; files a viewer receives are not.
     let audit_dir = dest_display.clone();
     let audit_upload = move |app: &AppHandle, kind: &str, name: &str, size: Option<u64>, detail: Option<String>| {
@@ -175,7 +203,7 @@ async fn receive_offer(
             };
             // Host-enforced file permission: auto-reject without prompting the
             // user when the viewer's file transfer is blocked.
-            if !pending_app.state::<AppState>().lock().viewer_permissions.files.load(Ordering::Relaxed) {
+            if !files_allowed.load(Ordering::Relaxed) {
                 emit_activity(&pending_app, "file", format!("blocked file \"{name}\""));
                 consent_audit(&pending_app, audit_kind::FILE_UPLOAD_REJECTED, &name, Some(size), Some("file access off".into()));
                 return ConsentDecision::Reject;
@@ -189,28 +217,7 @@ async fn receive_offer(
                 }
             }
             let audit_name = name.clone();
-            let (decision_tx, decision_rx) = oneshot::channel();
-            pending_app
-                .state::<AppState>()
-                .lock()
-                .pending_file_requests
-                .insert(id, decision_tx);
-            // A host started at sign-in may be hidden in the tray.
-            startup::reveal_if_hidden(&pending_app);
-            emit(
-                &pending_app,
-                "file_offer",
-                FileOffer {
-                    id,
-                    name,
-                    size,
-                    from,
-                    dir: dest_display,
-                    files: None,
-                },
-            );
-
-            match decision_rx.await.unwrap_or(false) {
+            match ask_about_files(&pending_app, id, FileOffer { id, name, size, from, dir: dest_display, files: None }).await {
                 true => {
                     consent_audit(&pending_app, audit_kind::FILE_UPLOAD_ACCEPTED, &audit_name, Some(size), None);
                     ConsentDecision::Accept
@@ -313,7 +320,7 @@ pub(crate) fn spawn_outgoing_file(
 ) -> oneshot::Receiver<Result<u64, String>> {
     let (offer_tx, offer_rx) = oneshot::channel();
     let task_app = app.clone();
-    tauri::async_runtime::spawn(async move {
+    user_files::spawn(async move {
         let transfer_id = Arc::new(Mutex::new(None));
         let progress_id = transfer_id.clone();
         let progress_app = task_app.clone();
@@ -462,9 +469,20 @@ pub(crate) fn serve_path(app: &AppHandle, req: u64, path: String, files_allowed:
         (state.file_outgoing.clone(), state.file_sealer.clone(), state.file_router.clone())
     };
     let (Some(outgoing), Some(sealer), Some(router)) = (outgoing, sealer, router) else { return };
-    let started = spawn_outgoing(app.clone(), path, outgoing.clone(), sealer.clone(), router, TransferGate::new(files_allowed), Some(reason));
+    let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        let Ok(Err(message)) = started.await else { return };
+        let started = {
+            let (outgoing, sealer) = (outgoing.clone(), sealer.clone());
+            // Even whether it is a folder is only looked up with the user's rights.
+            user_files::blocking(move || spawn_outgoing(app, path, outgoing, sealer, router, TransferGate::new(files_allowed), Some(reason))).await
+        };
+        let message = match started {
+            Ok(started) => match started.await {
+                Ok(Err(message)) => message,
+                _ => return,
+            },
+            Err(message) => message,
+        };
         let reply = protocol::browse::BrowseMsg::BrowseError { req, message };
         let sealed = lock_unpoisoned(&sealer).seal(&[Tag::Data as u8], &DataMsg::Browse(reply).to_bytes());
         let _ = outgoing.send_frame(Tag::Data, &sealed).await;
@@ -526,9 +544,9 @@ pub(crate) fn spawn_outgoing_folder(
 ) -> oneshot::Receiver<Result<u64, String>> {
     use host_core::folder::{FolderProgress, FolderSender, FolderTimeouts};
     let (offer_tx, offer_rx) = oneshot::channel();
-    tauri::async_runtime::spawn(async move {
+    user_files::spawn(async move {
         let root = PathBuf::from(&path);
-        let plan = match tauri::async_runtime::spawn_blocking(move || host_core::folder::scan_folder(&root)).await {
+        let plan = match tokio::task::spawn_blocking(move || host_core::folder::scan_folder(&root)).await {
             Ok(Ok(plan)) => plan,
             Ok(Err(error)) => {
                 let _ = offer_tx.send(Err(error.to_string()));
@@ -593,6 +611,7 @@ pub(crate) fn spawn_outgoing_folder(
 
 /// Ask the user about one incoming folder and, if accepted, receive the whole
 /// tree into a new folder. One prompt covers every file in it.
+#[allow(clippy::too_many_arguments)]
 async fn receive_folder_offer(
     app: AppHandle,
     mut source: host_core::datachan::TransferSource,
@@ -600,6 +619,7 @@ async fn receive_folder_offer(
     from: String,
     outgoing: ReliableSender,
     sealer: Arc<Mutex<Sealer>>,
+    files_allowed: Arc<AtomicBool>,
     is_host: bool,
 ) {
     use host_core::folder::{FolderProgress, FolderReceiver};
@@ -614,7 +634,6 @@ async fn receive_folder_offer(
     let pasted: PasteDone = Arc::new(Mutex::new(None));
     let pasted_slot = pasted.clone();
     let dest_display = dest_dir.display().to_string();
-    let files_allowed = app.state::<AppState>().lock().viewer_permissions.files.clone();
     let cancelled = Arc::new(AtomicBool::new(false));
     lock_unpoisoned(folder_cancels()).insert(id, cancelled.clone());
     // The file permission is checked per chunk across the whole folder.
@@ -654,11 +673,7 @@ async fn receive_folder_offer(
                 return ConsentDecision::Accept;
             }
         }
-        let (decision_tx, decision_rx) = oneshot::channel();
-        pending_app.state::<AppState>().lock().pending_file_requests.insert(id, decision_tx);
-        startup::reveal_if_hidden(&pending_app);
-        emit(&pending_app, "file_offer", FileOffer { id, name, size: total, from, dir: dest_display, files: Some(files) });
-        if decision_rx.await.unwrap_or(false) {
+        if ask_about_files(&pending_app, id, FileOffer { id, name, size: total, from, dir: dest_display, files: Some(files) }).await {
             consent_audit(&pending_app, audit_kind::FILE_UPLOAD_ACCEPTED, &details, None);
             ConsentDecision::Accept
         } else {

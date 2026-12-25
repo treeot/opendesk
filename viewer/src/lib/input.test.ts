@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, expect, it, vi } from "vitest";
-import { attachInput, containedRect, encodeInputEvent, keyboardLock, mapPointer, SEND_KEYS, shortcutEvents } from "./input";
+import { attachInput, containedRect, encodeInputEvent, keyboardLock, mapPointer, SEND_KEYS, shortcutEvents, WheelAccumulator } from "./input";
 
 describe("send keys", () => {
   it("presses and releases each shortcut with its modifiers held", () => {
@@ -246,15 +246,40 @@ describe("attachInput", () => {
       const blocked = new Promise<void>((resolve) => { release = resolve; });
       const send = (bytes: Uint8Array) => {
         const view = new DataView(bytes.buffer);
-        sent.push(bytes[0] === 1 ? `move ${view.getInt32(9)}` : bytes[0] === 2 ? `button ${bytes[10] ? "down" : "up"}` : `other ${bytes[0]}`);
+        sent.push(bytes[0] === 1 ? `move ${view.getInt32(9)}` : bytes[0] === 2 ? `button ${bytes[10] ? "down" : "up"}` : bytes[0] === 3 ? `scroll ${view.getInt32(9)},${view.getInt32(13)}` : `other ${bytes[0]}`);
         return sent.length === 1 ? blocked : Promise.resolve();
       };
       attachInput(canvas, send);
       const move = (x: number) => listeners.get("mousemove")!({ clientX: x, clientY: 0 } as MouseEvent);
       const down = () => listeners.get("mousedown")!({ button: 0, clientX: 0, clientY: 0 } as MouseEvent);
+      const wheel = (deltaY: number, deltaMode = 0) => listeners.get("wheel")!({ preventDefault: () => {}, clientX: 0, clientY: 0, deltaX: 0, deltaY, deltaMode } as unknown as WheelEvent);
       const flush = async () => { release(); await new Promise((resolve) => setTimeout(resolve, 0)); };
-      return { sent, move, down, flush };
+      return { sent, move, down, wheel, flush };
     };
+
+    it("skips a move to the position it just sent", async () => {
+      const { sent, move, flush } = setup();
+      move(1);
+      move(1);
+      await Promise.resolve();
+      move(1);
+      await flush();
+      expect(sent).toEqual(["move 1"]);
+    });
+
+    it("sums queued scrolls, but not past a click, and drops empty ones", async () => {
+      const { sent, wheel, down, flush } = setup();
+      wheel(0);
+      wheel(1, 1);
+      await Promise.resolve();
+      wheel(1, 1);
+      wheel(2, 1);
+      down();
+      wheel(-1, 1);
+      wheel(-1, 1);
+      await flush();
+      expect(sent).toEqual(["scroll 0,1", "scroll 0,3", "button down", "scroll 0,-2"]);
+    });
 
     it("sends only the latest move while the backend is busy", async () => {
       const { sent, move, flush } = setup();
@@ -312,5 +337,28 @@ describe("attachInput", () => {
     release();
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(sent).toEqual(["rel 1,1", "rel 3,2", "button down", "rel -4,0"]);
+  });
+});
+
+describe("WheelAccumulator", () => {
+  it("turns pixels into lines and keeps the remainder", () => {
+    const wheel = new WheelAccumulator();
+    expect(wheel.take(0, 40, 0)).toBeNull();
+    expect(wheel.take(0, 40, 0)).toBeNull();
+    expect(wheel.take(0, 40, 0)).toEqual({ dx: 0, dy: 1 });
+    expect(wheel.take(0, 100, 0)).toEqual({ dx: 0, dy: 1 });
+  });
+
+  it("passes lines through and scales pages", () => {
+    const wheel = new WheelAccumulator();
+    expect(wheel.take(-2, 3, 1)).toEqual({ dx: -2, dy: 3 });
+    expect(wheel.take(0, 1, 2)).toEqual({ dx: 0, dy: 3 });
+  });
+
+  it("drops the old rest when the direction flips", () => {
+    const wheel = new WheelAccumulator();
+    expect(wheel.take(0, 90, 0)).toBeNull();
+    expect(wheel.take(0, -50, 0)).toBeNull();
+    expect(wheel.take(0, -50, 0)).toEqual({ dx: 0, dy: -1 });
   });
 });

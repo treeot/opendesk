@@ -34,13 +34,13 @@ async fn shutdown_closes_every_socket_with_going_away() {
     // A host paired with a viewer, a host still waiting, and a socket that
     // has not sent its first message yet.
     let (mut host, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
-    host.send(control(Control::Register { peer_id: "123456789".into(), token: "00".repeat(32), ver: 1 })).await.unwrap();
+    host.send(control(Control::Register { peer_id: "123456789".into(), token: "00".repeat(32), ver: 1, pass: None })).await.unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
     let (mut viewer, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
-    viewer.send(control(Control::Connect { target: "123456789".into(), peer_id: "987654321".into(), ver: 1 })).await.unwrap();
+    viewer.send(control(Control::Connect { target: "123456789".into(), peer_id: "987654321".into(), ver: 1, pass: None })).await.unwrap();
     let _paired = viewer.next().await.unwrap().unwrap();
     let (mut parked, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
-    parked.send(control(Control::Register { peer_id: "111111111".into(), token: "11".repeat(32), ver: 1 })).await.unwrap();
+    parked.send(control(Control::Register { peer_id: "111111111".into(), token: "11".repeat(32), ver: 1, pass: None })).await.unwrap();
     let (mut silent, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(relay.handle.active_connections(), 4);
@@ -89,7 +89,7 @@ async fn a_socket_that_never_sends_its_first_message_is_dropped() {
 async fn a_host_nobody_connects_to_is_closed_cleanly() {
     let relay = relay::spawn_test_server_with(settings(&[("RELAY_PAIR_TIMEOUT_SECS", "1")])).await;
     let (mut host, _) = tokio_tungstenite::connect_async(format!("ws://{}/ws", relay.addr)).await.unwrap();
-    host.send(control(Control::Register { peer_id: "123456789".into(), token: "00".repeat(32), ver: 1 })).await.unwrap();
+    host.send(control(Control::Register { peer_id: "123456789".into(), token: "00".repeat(32), ver: 1, pass: None })).await.unwrap();
     assert_eq!(close_code(&mut host).await, Some(CloseCode::Normal));
 }
 
@@ -111,14 +111,14 @@ async fn metrics_count_sessions_bytes_and_refusals() {
     let url = format!("ws://{}/ws", relay.addr);
 
     let (mut stray, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
-    stray.send(control(Control::Connect { target: "555555555".into(), peer_id: "987654321".into(), ver: 1 })).await.unwrap();
+    stray.send(control(Control::Connect { target: "555555555".into(), peer_id: "987654321".into(), ver: 1, pass: None })).await.unwrap();
     let _refused = stray.next().await;
 
     let (mut host, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
-    host.send(control(Control::Register { peer_id: "123456789".into(), token: "00".repeat(32), ver: 1 })).await.unwrap();
+    host.send(control(Control::Register { peer_id: "123456789".into(), token: "00".repeat(32), ver: 1, pass: None })).await.unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
     let (mut viewer, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
-    viewer.send(control(Control::Connect { target: "123456789".into(), peer_id: "987654321".into(), ver: 1 })).await.unwrap();
+    viewer.send(control(Control::Connect { target: "123456789".into(), peer_id: "987654321".into(), ver: 1, pass: None })).await.unwrap();
     let _paired = viewer.next().await.unwrap().unwrap();
     let payload = frame::wrap(Tag::Video, &[7; 100]);
     host.send(Message::Binary(payload.clone().into())).await.unwrap();
